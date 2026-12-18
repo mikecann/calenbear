@@ -1,0 +1,26 @@
+# Calenbear: a Mac calendar that shows every account the Mac knows about
+# (personal and work Google, iCloud, holidays) in one week view, with an
+# invite sent to two of your addresses shown once.
+#
+# core: plain Rust, no Apple frameworks (merging, declines, layout). It's
+#       the part meant to move into Threadbear later as it is.
+# eventkit: the Mac's calendar store, through a small Objective-C shim.
+# app: the GPUI window.
+[workspace]
+resolver = "2"
+members = ["core", "eventkit", "app"]
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+print_stderr = "deny" # A GUI app's stderr can be closed; use let _ = writeln!(std::io::stderr(), ...).
+print_stdout = "deny"
+todo = "deny"
+unimplemented = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny" # Every unsafe block says why it's sound, in a // SAFETY: comment.
+unwrap_used = "warn"
+expect_used = "warn"
+type_complexity = "allow" # GPUI's callback types are long by nature.
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Builds Calenbear.app (release), signs it with this Mac's Apple Development
+# identity so macOS's Calendars permission sticks from one build to the next,
+# and installs it to /Applications, restarting it if it was running.
+#
+#   scripts/install-app.sh            build, install, open
+#   scripts/install-app.sh --no-open  build and install only
+#   scripts/install-app.sh --demo     also open a copy on made-up data
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bundle_id="app.mikecann.calenbear"
+open_after=true
+for arg in "$@"; do
+  case "$arg" in
+    --no-open) open_after=false ;;
+  esac
+done
+
+cd "$root"
+taskpolicy -b cargo build --release -p calenbear
+
+out="$root/dist/Calenbear.app"
+rm -rf "$out"
+mkdir -p "$out/Contents/MacOS" "$out/Contents/Resources"
+cp "$root/target/release/calenbear" "$out/Contents/MacOS/Calenbear"
+if [ -f "$root/assets/Calenbear.icns" ]; then
+  cp "$root/assets/Calenbear.icns" "$out/Contents/Resources/Calenbear.icns"
+fi
+commit="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+cat > "$out/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Calenbear</string>
+  <key>CFBundleDisplayName</key><string>Calenbear</string>
+  <key>CFBundleIdentifier</key><string>$bundle_id</string>
+  <key>CFBundleExecutable</key><string>Calenbear</string>
+  <key>CFBundleIconFile</key><string>Calenbear</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>$commit</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Calenbear shows the calendars on this Mac in one week view. Nothing leaves your Mac.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Calenbear shows the calendars on this Mac in one week view. Nothing leaves your Mac.</string>
+</dict>
+</plist>
+PLIST
+
+identity="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ && !/CSSMERR_/ { print $2; exit }' || true)"
+if [ -n "$identity" ]; then
+  codesign --force --timestamp=none --sign "$identity" "$out"
+else
+  codesign --force --sign - --requirements "=designated => identifier \"$bundle_id\"" "$out"
+fi
+
+if pgrep -x Calenbear >/dev/null; then
+  osascript -e 'tell application id "app.mikecann.calenbear" to quit' >/dev/null 2>&1 || pkill -x Calenbear || true
+  for _ in $(seq 1 20); do pgrep -x Calenbear >/dev/null || break; sleep 0.25; done
+fi
+rm -rf /Applications/Calenbear.app
+cp -R "$out" /Applications/Calenbear.app
+echo "Installed /Applications/Calenbear.app ($commit)"
+if [ "$open_after" = true ]; then
+  open /Applications/Calenbear.app
+fi

@@ -1,0 +1,13 @@
+[package]
+name = "calenbear-core"
+version = "0.1.0"
+description = "Calenbear's calendar logic: merging double invites, declines, week layout. No Apple frameworks."
+edition = "2021"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,5 @@
+Generate one image with your image generation tool and save it as icon.png in the current directory, then print its absolute path. Do not write code or any other files.
+
+The image: a square 1:1 macOS app icon. Cute, bold cartoon illustration like a polished modern app icon: thick dark outlines, soft cel shading, one clear centred subject filling about 70% of the frame, on a flat very dark desaturated slate background (#23262b) filling the whole square edge to edge. No text, no letters, no numbers, no logos, no border, no frame, no rounded-corner mask. It must still read clearly when shown at 20 pixels.
+
+Subject: a friendly round brown bear cub peeking over the top of a tear-off desk calendar page, the page has a red header band with two binder rings and a plain grid of squares (no numbers), the bear's paws resting on the top edge.

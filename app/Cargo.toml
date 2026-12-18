@@ -1,0 +1,24 @@
+[package]
+name = "calenbear"
+version = "0.1.0"
+description = "Calenbear: every calendar on the Mac in one week view, double invites shown once."
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "calenbear"
+path = "src/main.rs"
+
+[dependencies]
+calenbear-core = { path = "../core" }
+calenbear-eventkit = { path = "../eventkit" }
+# The same GPUI as Threadbear's desktop app, so the views can move into it
+# later. Exactly this version: gpui-kit is young.
+gpui-kit = "=0.9.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

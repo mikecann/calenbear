@@ -1,0 +1,18 @@
+[package]
+name = "calenbear-eventkit"
+version = "0.1.0"
+description = "The Mac's calendar store (EventKit) for Calenbear, through a small Objective-C shim."
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[dependencies]
+calenbear-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

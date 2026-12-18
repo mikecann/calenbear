@@ -1,7 +1,9 @@
 //! The Upcoming panel: the next two weeks as a list, by day, with how long
 //! until each thing and a Join button for calls.
 
-use calenbear_core::{list_days, list_upcoming, notes_to_plain_text, DaySpan, MergedEvent};
+use calenbear_core::{
+    list_days, list_note_links, list_upcoming, parse_notes, DaySpan, MergedEvent,
+};
 use chrono::{Local, NaiveDate, TimeZone};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -174,8 +176,8 @@ impl UpcomingPanel {
                 at(shown.ends_at).map(format_clock_with_half),
             )
         };
-        let notes = shown.notes.as_deref().map(notes_to_plain_text);
-        let link = find_event_link(shown, notes.as_deref()).filter(|url| is_call_link(url));
+        let notes = shown.notes.as_deref().map(parse_notes).unwrap_or_default();
+        let link = find_event_link(shown, list_note_links(&notes)).filter(|url| is_call_link(url));
         let place = shown
             .location
             .clone()

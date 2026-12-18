@@ -5,6 +5,7 @@
 mod access;
 mod demo;
 mod month_load;
+mod notes_view;
 mod panels;
 mod settings;
 mod shell;

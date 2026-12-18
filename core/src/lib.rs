@@ -16,7 +16,7 @@ pub use model::{CalendarEvent, CalendarInfo, CalendarKind, MergedEvent, Particip
 pub use month::{
     find_finished_to_hide, fit_row, list_month_weeks, place_in_lanes, FittedRow, RowSpan,
 };
-pub use notes::notes_to_plain_text;
+pub use notes::{list_note_links, parse_notes, shorten_link, NoteLine, NoteLineKind, NoteSpan};
 pub use now::{find_day_progress, find_next_up, format_starts_in};
 pub use upcoming::{list_upcoming, UpcomingDay};
 pub use week::{find_week_start, get_local_midnight, list_days, list_week_days, DaySpan};

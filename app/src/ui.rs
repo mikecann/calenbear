@@ -130,30 +130,21 @@ pub fn is_web_address(text: &str) -> bool {
 /// The event's link to open: its own URL or location if it's a web address,
 /// or else the first video call link in its notes (Google Meet invites,
 /// some Zoom ones).
-pub fn find_event_link(event: &CalendarEvent, plain_notes: Option<&str>) -> Option<String> {
+pub fn find_event_link<'a>(
+    event: &CalendarEvent,
+    note_links: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
     [&event.url, &event.location]
         .into_iter()
         .flatten()
         .find(|text| is_web_address(text))
         .cloned()
-        .or_else(|| plain_notes.and_then(find_meeting_link))
-}
-
-fn find_meeting_link(notes: &str) -> Option<String> {
-    notes
-        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"'))
-        .find(|word| {
-            is_web_address(word)
-                && [
-                    "zoom.us/",
-                    "meet.google.com/",
-                    "teams.microsoft.com/",
-                    "whereby.com/",
-                ]
-                .iter()
-                .any(|host| word.contains(host))
+        .or_else(|| {
+            note_links
+                .into_iter()
+                .find(|link| is_call_link(link))
+                .map(str::to_string)
         })
-        .map(|word| word.trim_end_matches(['.', ',', ';']).to_string())
 }
 
 pub fn find_link_host(url: &str) -> String {
@@ -247,7 +238,7 @@ pub fn format_wait(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_meeting_link, format_wait, is_call_link, name_link};
+    use super::{format_wait, is_call_link, name_link};
 
     #[test]
     fn waits_read_naturally() {
@@ -268,15 +259,5 @@ mod tests {
         assert_eq!(name_link("https://www.example.com/x"), "Open example.com");
         assert!(is_call_link("https://meet.google.com/abc"));
         assert!(!is_call_link("https://example.com/"));
-    }
-
-    #[test]
-    fn meeting_links_are_found_in_notes() {
-        let notes = "Join: https://meet.google.com/abc-defg-hij. Or dial in.";
-        assert_eq!(
-            find_meeting_link(notes).as_deref(),
-            Some("https://meet.google.com/abc-defg-hij")
-        );
-        assert_eq!(find_meeting_link("see https://example.com/doc"), None);
     }
 }

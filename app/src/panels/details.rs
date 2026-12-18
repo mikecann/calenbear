@@ -1,8 +1,10 @@
 //! The Details panel: the event last clicked in any panel.
 
-use calenbear_core::{notes_to_plain_text, Participation};
+use calenbear_core::{list_note_links, parse_notes, Participation};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::notes_view::render_note_lines;
 use crate::panels::{panel_root, render_empty_state};
 use crate::store::CalendarStore;
 use crate::theme::{self, solid};
@@ -42,16 +44,13 @@ impl Render for DetailsPanel {
             return root.child(render_empty_state("Click an event to see it here."));
         };
         let shown = &event.shown;
-        let notes = shown
-            .notes
-            .as_deref()
-            .map(notes_to_plain_text)
-            .filter(|n| !n.is_empty());
-        let link = find_event_link(shown, notes.as_deref());
+        let notes = shown.notes.as_deref().map(parse_notes).unwrap_or_default();
+        let link = find_event_link(shown, list_note_links(&notes));
         let place = shown
             .location
-            .clone()
-            .filter(|l| !l.trim().is_empty() && !is_web_address(l));
+            .as_deref()
+            .filter(|l| !l.trim().is_empty() && !is_web_address(l))
+            .map(parse_notes);
         let answer = match event.participation {
             Participation::Accepted => Some("Going"),
             Participation::Tentative => Some("Maybe"),
@@ -123,7 +122,11 @@ impl Render for DetailsPanel {
                     .child(format_when(shown)),
             )
             .children(answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)))
-            .children(place.map(|p| div().mt(px(12.)).child(p)))
+            .children(place.map(|place| {
+                div()
+                    .mt(px(10.))
+                    .children(render_note_lines("place", &place, MAX_NOTES_CHARS))
+            }))
             .children(link.map(|url| {
                 let open = url.clone();
                 let label = name_link(&url);
@@ -143,13 +146,13 @@ impl Render for DetailsPanel {
             }))
             .child(section("Calendars"))
             .child(div().flex().flex_col().gap(px(6.)).children(calendars))
-            .children(notes.map(|notes| {
-                div().child(section("Notes")).child(
-                    div()
-                        .text_color(solid(theme::MUTED))
-                        .child(notes.chars().take(MAX_NOTES_CHARS).collect::<String>()),
-                )
-            }));
+            .when(!notes.is_empty(), |body| {
+                body.child(section("Notes")).children(render_note_lines(
+                    "notes",
+                    &notes,
+                    MAX_NOTES_CHARS,
+                ))
+            });
         root.child(body)
     }
 }

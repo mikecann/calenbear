@@ -153,7 +153,7 @@ pub fn list_demo_events(starts_at: i64, ends_at: i64) -> Vec<CalendarEvent> {
             })
         })
         .collect();
-    if let Some(event) = all_day(monday, 4, "holidays", "Christmas Day") {
+    if let Some(event) = all_day(monday, 4, "holidays", "Last day of school") {
         out.push(event);
     }
     out.retain(|e| e.ends_at > starts_at && e.starts_at < ends_at);

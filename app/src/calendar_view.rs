@@ -831,8 +831,13 @@ impl CalendarView {
                 cx.notify();
             }))
             .child(title_row)
-            .when(height >= 34., |b| {
-                b.child(div().opacity(0.8).child(format_time_range(&event.shown)))
+            .when(height >= 44., |b| {
+                b.child(
+                    div()
+                        .opacity(0.8)
+                        .truncate()
+                        .child(format_time_range(&event.shown)),
+                )
             })
     }
 }

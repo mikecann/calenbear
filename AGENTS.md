@@ -31,3 +31,10 @@ so it can move into Threadbear later.
   identity (so the Calendars permission sticks), installed to /Applications.
   The bundle has no hardened runtime: with it, calendar access would need an
   entitlement.
+- Check real data yourself rather than asking Mike to look, without
+  seeing it: `open -n -W --env CALENBEAR_NOTES_CHECK=/tmp/x.json
+  /Applications/Calenbear.app` parses every real event's notes and writes
+  counts only (links, addresses left as text, leftover tags). Add counts
+  there for new kinds of check. After installing, confirm
+  /Applications/Calenbear.app's CFBundleVersion is HEAD and the running
+  process started after the install.

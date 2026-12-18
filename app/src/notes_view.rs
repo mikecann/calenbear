@@ -1,10 +1,11 @@
-//! Draws parsed notes (core's `parse_notes`) through the kit's Markdown text
-//! view, so they can be selected and copied (⌘C) like any text: paragraphs
-//! and nested bullets, bold, meeting IDs and passcodes as code with a ⧉
-//! that copies them, and links that open in the browser.
+//! Draws parsed notes (core's `parse_notes`) through the kit's text view, as
+//! HTML (escaping it is simple, where Markdown reads dashes, `$$` and
+//! indents as syntax), so they can be selected and copied (⌘C) like any
+//! text: paragraphs and nested bullets, bold, meeting IDs and passcodes as
+//! code with a ⧉ that copies them, and links that open in the browser.
 
-use calenbear_core::{notes_to_markdown, read_copy_link, NoteLine};
-use gpui_kit::base::{TextView, TextViewStyle};
+use calenbear_core::{notes_to_html, read_copy_link, NoteLine, COPY_ICON};
+use gpui_kit::base::{input::Copy, TextSelection, TextView, TextViewStyle};
 use gpui_kit::*;
 
 use crate::theme::{self, solid};
@@ -30,16 +31,36 @@ pub fn render_notes(
         })
         .cloned()
         .collect();
-    TextView::markdown(id, notes_to_markdown(&shown))
+    TextView::html(id, notes_to_html(&shown))
         .selectable(true)
         .style(notes_style())
-        .on_link_click(move |href, _, window, cx| match read_copy_link(href) {
-            Some(value) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                on_copy(value, window, cx);
+        .on_link_click(move |href, click, window, cx| {
+            // Left clicks only: a right click shouldn't open or copy.
+            if let ClickEvent::Mouse(click) = click {
+                if click.up.button != MouseButton::Left {
+                    return;
+                }
             }
-            None => cx.open_url(href),
+            match read_copy_link(href) {
+                Some(value) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                    on_copy(value, window, cx);
+                }
+                None => cx.open_url(href),
+            }
         })
+}
+
+/// For the panel showing notes (it's what has the focus when ⌘C comes, so
+/// it sees the copy before the window's root does): copies the selection
+/// without the ⧉s, which are text in the view but not in the notes.
+pub fn copy_without_icons(_: &Copy, window: &mut Window, cx: &mut App) {
+    let selected = TextSelection::selected_text(window, cx);
+    if selected.contains(COPY_ICON) {
+        let cleaned = selected.replace(&format!(" {COPY_ICON}"), "");
+        cx.write_to_clipboard(ClipboardItem::new_string(cleaned.trim().to_string()));
+        cx.stop_propagation();
+    }
 }
 
 /// Calenbear's colours: the kit's own would make links its accent red.

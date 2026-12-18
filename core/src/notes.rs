@@ -52,47 +52,145 @@ pub fn parse_notes(raw: &str) -> Vec<NoteLine> {
     lines
 }
 
-/// Where a copy control's link points: clicking it copies `value` rather
+/// Where a copy control's link points: clicking it copies its value rather
 /// than opening anything.
 pub const COPY_SCHEME: &str = "calenbear-copy:";
 
-/// The notes as Markdown, for a text view that draws, selects and copies
-/// it. Text is escaped so nothing in it reads as Markdown by accident, and
-/// each meeting ID or passcode is followed by a ⧉ that copies it.
-pub fn notes_to_markdown(lines: &[NoteLine]) -> String {
+/// Lists nest at most this deep: deeper ones are drawn at this depth, so a
+/// pathological invite can't blow up into a huge document.
+const MAX_LIST_DEPTH: usize = 8;
+
+/// The notes as HTML for the kit's text view, which draws, selects and
+/// copies it. Only the tags made here appear: every bit of the notes' own
+/// text is escaped. Each meeting ID or passcode is followed by a ⧉ link
+/// that copies it whole.
+pub fn notes_to_html(lines: &[NoteLine]) -> String {
     let mut out = String::new();
-    let mut last_kind: Option<NoteLineKind> = None;
+    let mut in_paragraph = false;
+    // Lists open, each with an item open in it.
+    let mut open_lists = 0usize;
     for line in lines {
-        let is_bullet = matches!(line.kind, NoteLineKind::Bullet { .. });
-        match (last_kind, line.kind) {
-            (_, NoteLineKind::Gap) => {}
-            (None, _) => {}
-            (Some(NoteLineKind::Gap), _) => out.push_str("\n\n"),
-            // Into or out of a list takes a blank line, or the paragraph
-            // runs on into the list item.
-            (Some(NoteLineKind::Bullet { .. }), _) if !is_bullet => out.push_str("\n\n"),
-            (Some(NoteLineKind::Paragraph), _) if is_bullet => out.push_str("\n\n"),
-            (Some(NoteLineKind::Paragraph), _) => out.push_str("  \n"),
-            (Some(_), _) => out.push('\n'),
-        }
         match line.kind {
-            NoteLineKind::Gap => {}
-            NoteLineKind::Bullet { depth } => {
-                out.push_str(&"  ".repeat(depth));
-                out.push_str("- ");
-                push_spans_as_markdown(&mut out, &line.spans);
+            NoteLineKind::Gap => {
+                close_paragraph(&mut out, &mut in_paragraph);
+                close_lists(&mut out, &mut open_lists, 0);
             }
             NoteLineKind::Paragraph => {
-                let start = out.len();
-                push_spans_as_markdown(&mut out, &line.spans);
-                escape_line_start(&mut out, start);
+                close_lists(&mut out, &mut open_lists, 0);
+                if in_paragraph {
+                    out.push_str("<br>");
+                } else {
+                    out.push_str("<p>");
+                    in_paragraph = true;
+                }
+                push_spans_as_html(&mut out, &line.spans);
+            }
+            NoteLineKind::Bullet { depth } => {
+                close_paragraph(&mut out, &mut in_paragraph);
+                // One level deeper than the item before at most.
+                let lists = (depth + 1).min(open_lists + 1).min(MAX_LIST_DEPTH);
+                close_lists(&mut out, &mut open_lists, lists);
+                if open_lists == lists {
+                    out.push_str("</li><li>");
+                } else {
+                    out.push_str("<ul><li>");
+                    open_lists += 1;
+                }
+                push_spans_as_html(&mut out, &line.spans);
             }
         }
-        if line.kind != NoteLineKind::Gap || last_kind.is_some() {
-            last_kind = Some(line.kind);
+    }
+    close_paragraph(&mut out, &mut in_paragraph);
+    close_lists(&mut out, &mut open_lists, 0);
+    out
+}
+
+fn close_paragraph(out: &mut String, in_paragraph: &mut bool) {
+    if *in_paragraph {
+        out.push_str("</p>");
+        *in_paragraph = false;
+    }
+}
+
+fn close_lists(out: &mut String, open_lists: &mut usize, keep: usize) {
+    while *open_lists > keep {
+        out.push_str("</li></ul>");
+        *open_lists -= 1;
+    }
+}
+
+fn push_spans_as_html(out: &mut String, spans: &[NoteSpan]) {
+    // A value split over several spans (`ab<b>12</b>`) gets one ⧉ for all of it.
+    let mut code_value = String::new();
+    for (index, span) in spans.iter().enumerate() {
+        let is_code = span.code && span.link.is_none();
+        let mut shown = escape_html(&span.text);
+        if is_code {
+            shown = format!("<code>{shown}</code>");
+            code_value.push_str(&span.text);
+        }
+        if span.bold {
+            shown = format!("<b>{shown}</b>");
+        }
+        if let Some(href) = &span.link {
+            shown = format!("<a href=\"{}\">{shown}</a>", escape_href(href));
+        }
+        out.push_str(&shown);
+        let code_ends = is_code
+            && !spans
+                .get(index + 1)
+                .is_some_and(|next| next.code && next.link.is_none());
+        if code_ends {
+            let value = std::mem::take(&mut code_value);
+            out.push_str(&format!(
+                " <a href=\"{}\">{COPY_ICON}</a>",
+                make_copy_link(value.trim())
+            ));
+        }
+    }
+}
+
+/// The copy control's text: kept out of what ⌘C copies by the app.
+pub const COPY_ICON: &str = "⧉";
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
         }
     }
     out
+}
+
+/// An address as an attribute value: escaped, with spaces and control
+/// characters (a stray line break) encoded rather than breaking it.
+fn escape_href(href: &str) -> String {
+    let mut out = String::with_capacity(href.len());
+    for c in href.chars() {
+        if c.is_whitespace() || c.is_control() {
+            let mut bytes = [0; 4];
+            for byte in c.encode_utf8(&mut bytes).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    escape_html(&out)
+}
+
+/// The tags in some HTML, in order, as `notes_to_html` writes them (`a`,
+/// `/p`), for checks that nothing else got in.
+pub fn list_html_tags(html: &str) -> Vec<&str> {
+    html.split('<')
+        .skip(1)
+        .filter_map(|rest| rest.split(['>', ' ']).next())
+        .collect()
 }
 
 /// The value a copy control's link carries, or `None` for a real link.
@@ -130,77 +228,6 @@ fn make_copy_link(value: &str) -> String {
         }
     }
     href
-}
-
-fn push_spans_as_markdown(out: &mut String, spans: &[NoteSpan]) {
-    for span in spans {
-        // Markdown's markers can't hug spaces, so they go inside them.
-        let text = span.text.as_str();
-        let lead = &text[..text.len() - text.trim_start().len()];
-        let trail = &text[text.trim_end().len()..];
-        let inner = text.trim();
-        out.push_str(lead);
-        if inner.is_empty() {
-            continue;
-        }
-        let mut shown = if span.code {
-            format_code(inner)
-        } else {
-            escape_markdown(inner)
-        };
-        if span.bold {
-            shown = format!("**{shown}**");
-        }
-        match (&span.link, span.code) {
-            (Some(href), _) => out.push_str(&format!("[{shown}](<{}>)", escape_href(href))),
-            (None, true) => out.push_str(&format!("{shown} [⧉](<{}>)", make_copy_link(inner))),
-            (None, false) => out.push_str(&shown),
-        }
-        out.push_str(trail);
-    }
-}
-
-fn format_code(text: &str) -> String {
-    let fence = if text.contains('`') { "``" } else { "`" };
-    let pad = if text.starts_with('`') || text.ends_with('`') {
-        " "
-    } else {
-        ""
-    };
-    format!("{fence}{pad}{text}{pad}{fence}")
-}
-
-fn escape_markdown(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(
-            c,
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '|' | '&' | '!'
-        ) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// A paragraph starting `- `, `+ ` or `1. ` would be a list.
-fn escape_line_start(out: &mut String, start: usize) {
-    let line = &out[start..];
-    if line.starts_with("- ") || line.starts_with("+ ") {
-        out.insert(start, '\\');
-        return;
-    }
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0 && matches!(line[digits..].chars().next(), Some('.' | ')')) {
-        out.insert(start + digits, '\\');
-    }
-}
-
-fn escape_href(href: &str) -> String {
-    href.replace('<', "%3C")
-        .replace('>', "%3E")
-        .replace(' ', "%20")
 }
 
 /// Every link in the notes, in reading order.
@@ -1011,19 +1038,51 @@ mod tests {
     }
 
     #[test]
-    fn notes_become_safe_markdown() {
+    fn notes_become_html_with_one_copy_per_value() {
         let lines = parse_notes(
-            "<p><strong>Agenda:</strong> 1 * 2</p><ul><li>Sam (<a href=\"https://l.example/s\">LinkedIn</a>)<ul><li>[x]</li></ul></li></ul><p>Meeting ID: 86 9</p><p>Passcode: a&amp;b</p><br><p>- not a list</p>",
+            "<p><strong>Agenda:</strong> 1 &lt;b&gt; 2</p><ul><li>Sam (<a href=\"https://l.example/s?a=1&amp;copy=2\">LinkedIn</a>)<ul><li>x</li></ul></li></ul><p>Meeting ID: 86 9</p><p>Passcode: ab<b>12</b></p>",
         );
         assert_eq!(
-            notes_to_markdown(&lines),
-            "**Agenda:** 1 \\* 2\n\n- Sam ([LinkedIn](<https://l.example/s>))\n  - \\[x\\]\n\nMeeting ID: `86 9` [⧉](<calenbear-copy:86%209>)  \nPasscode: `a&b` [⧉](<calenbear-copy:a%26b>)\n\n\\- not a list"
+            notes_to_html(&lines),
+            "<p><b>Agenda:</b> 1 &lt;b&gt; 2</p>\
+             <ul><li>Sam (<a href=\"https://l.example/s?a=1&amp;copy=2\">LinkedIn</a>)\
+             <ul><li>x</li></ul></li></ul>\
+             <p>Meeting ID: <code>86 9</code> <a href=\"calenbear-copy:86%209\">⧉</a><br>\
+             Passcode: <code>ab</code><b><code>12</code></b> <a href=\"calenbear-copy:ab12\">⧉</a></p>"
         );
         assert_eq!(
             read_copy_link("calenbear-copy:a%26b").as_deref(),
             Some("a&b")
         );
         assert_eq!(read_copy_link("https://x.example"), None);
+    }
+
+    #[test]
+    fn markdown_lookalikes_stay_text() {
+        // Setext underlines, math fences, backticks and deep indents are all
+        // just text in HTML, and lists never jump more than a level.
+        let lines = parse_notes(
+            "Talk soon\n--\n$$ budget\nPasscode: x``y\n        - deep https://a.example/b",
+        );
+        let html = notes_to_html(&lines);
+        assert_eq!(
+            html,
+            "<p>Talk soon<br>--<br>$$ budget<br>Passcode: <code>x``y</code> <a href=\"calenbear-copy:x%60%60y\">⧉</a></p>\
+             <ul><li>deep <a href=\"https://a.example/b\">a.example/b</a></li></ul>"
+        );
+        assert!(list_html_tags(&html).iter().all(|tag| [
+            "p", "/p", "br", "code", "/code", "a", "/a", "ul", "/ul", "li", "/li"
+        ]
+        .contains(tag)));
+    }
+
+    #[test]
+    fn addresses_cannot_break_out_of_their_attribute() {
+        let line = paragraph(vec![link("Join", "https://x.example/a\nb\"><b>c")]);
+        assert_eq!(
+            notes_to_html(&[line]),
+            "<p><a href=\"https://x.example/a%0Ab&quot;&gt;&lt;b&gt;c\">Join</a></p>"
+        );
     }
 
     #[test]

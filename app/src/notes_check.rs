@@ -7,7 +7,9 @@
 
 use std::io::Write as _;
 
-use calenbear_core::{find_note_problems, notes_to_markdown, parse_notes, NoteProblems};
+use calenbear_core::{
+    find_note_problems, list_html_tags, notes_to_html, parse_notes, NoteProblems, COPY_SCHEME,
+};
 use calenbear_eventkit::{list_events, read_access_status, AccessStatus};
 
 const DAYS_EACH_WAY: i64 = 90;
@@ -38,7 +40,7 @@ fn build_report() -> Result<serde_json::Value, String> {
     let mut with_notes = 0;
     let mut with_addresses_but_no_links = 0;
     let mut with_problems = 0;
-    // Links and ⧉s the Markdown for the text view should carry but doesn't.
+    // Notes whose HTML for the text view has a stray tag, or lost a link or ⧉.
     let mut markdown_mismatches = 0;
     for event in &events {
         let texts: Vec<&str> = [event.notes.as_deref(), event.location.as_deref()]
@@ -53,12 +55,20 @@ fn build_report() -> Result<serde_json::Value, String> {
         for text in &texts {
             let lines = parse_notes(text);
             let found = find_note_problems(&lines);
-            let codes = lines
-                .iter()
-                .flat_map(|line| &line.spans)
-                .filter(|span| span.code && span.link.is_none())
-                .count();
-            if notes_to_markdown(&lines).matches("](<").count() != found.links + codes {
+            // The HTML for the text view: only its own tags, and a link for
+            // every link the notes have, plus at least one ⧉ if any codes.
+            let html = notes_to_html(&lines);
+            let tags_ok = list_html_tags(&html).iter().all(|tag| {
+                [
+                    "p", "/p", "br", "b", "/b", "code", "/code", "a", "/a", "ul", "/ul", "li",
+                    "/li",
+                ]
+                .contains(tag)
+            });
+            let copy_links = html.matches(&format!("href=\"{COPY_SCHEME}")).count();
+            let other_links = html.matches("<a ").count() - copy_links;
+            let has_codes = lines.iter().flat_map(|l| &l.spans).any(|s| s.code);
+            if !tags_ok || other_links != found.links || has_codes != (copy_links > 0) {
                 markdown_mismatches += 1;
             }
             problems.links += found.links;
@@ -89,6 +99,6 @@ fn build_report() -> Result<serde_json::Value, String> {
         "leftover_entities": total.leftover_entities,
         "events_with_problems": with_problems,
         "events_with_addresses_but_no_links": with_addresses_but_no_links,
-        "events_whose_markdown_drops_links": markdown_mismatches,
+        "events_whose_html_is_off": markdown_mismatches,
     }))
 }

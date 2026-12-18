@@ -17,8 +17,9 @@ pub use month::{
     find_finished_to_hide, fit_row, list_month_weeks, place_in_lanes, FittedRow, RowSpan,
 };
 pub use notes::{
-    find_note_problems, list_note_links, notes_to_markdown, parse_notes, read_copy_link,
-    shorten_link, NoteLine, NoteLineKind, NoteProblems, NoteSpan,
+    find_note_problems, list_html_tags, list_note_links, notes_to_html, parse_notes,
+    read_copy_link, shorten_link, NoteLine, NoteLineKind, NoteProblems, NoteSpan, COPY_ICON,
+    COPY_SCHEME,
 };
 pub use now::{find_day_progress, find_next_up, format_starts_in};
 pub use upcoming::{list_upcoming, UpcomingDay};

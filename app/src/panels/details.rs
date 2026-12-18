@@ -4,7 +4,7 @@ use calenbear_core::{list_note_links, parse_notes, Participation};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::notes_view::render_notes;
+use crate::notes_view::{copy_without_icons, render_notes};
 use crate::panels::{panel_root, render_empty_state};
 use crate::store::CalendarStore;
 use crate::theme::{self, solid};
@@ -18,8 +18,9 @@ const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
 pub struct DetailsPanel {
     store: Entity<CalendarStore>,
     focus: FocusHandle,
-    /// The value a ⧉ just copied, shown until `_clear_copied` fires.
-    copied: Option<String>,
+    /// The event and value a ⧉ just copied, shown until `_clear_copied`
+    /// fires, and only while that event is still the one shown.
+    copied: Option<(String, String)>,
     _clear_copied: Option<Task<()>>,
     _store_changed: Subscription,
 }
@@ -37,7 +38,10 @@ impl DetailsPanel {
     }
 
     fn show_copied(&mut self, value: String, cx: &mut Context<Self>) {
-        self.copied = Some(value);
+        let Some(event_id) = self.store.read(cx).picked().map(|e| e.shown.id.clone()) else {
+            return;
+        };
+        self.copied = Some((event_id, value));
         self._clear_copied = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_FOR).await;
             let _ = this.update(cx, |panel, cx| {
@@ -68,7 +72,9 @@ impl Focusable for DetailsPanel {
 
 impl Render for DetailsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = panel_root(&self.focus, "details-panel");
+        let root = panel_root(&self.focus, "details-panel").capture_action(copy_without_icons);
+        let on_copy_in_place = self.listen_for_copies(cx);
+        let on_copy_in_notes = self.listen_for_copies(cx);
         let store = self.store.read(cx);
         let Some(event) = store.picked() else {
             return root.child(render_empty_state("Click an event to see it here."));
@@ -157,7 +163,7 @@ impl Render for DetailsPanel {
                     "place",
                     &place,
                     MAX_NOTES_CHARS,
-                    self.listen_for_copies(cx),
+                    on_copy_in_place,
                 ))
             }))
             .children(link.map(|url| {
@@ -184,10 +190,15 @@ impl Render for DetailsPanel {
                     "notes",
                     &notes,
                     MAX_NOTES_CHARS,
-                    self.listen_for_copies(cx),
+                    on_copy_in_notes,
                 ))
             });
-        root.child(body).children(self.copied.as_ref().map(|value| {
+        let copied = self
+            .copied
+            .as_ref()
+            .filter(|(event_id, _)| *event_id == shown.id)
+            .map(|(_, value)| value.clone());
+        root.child(body).children(copied.map(|value| {
             div()
                 .absolute()
                 .bottom(px(12.))

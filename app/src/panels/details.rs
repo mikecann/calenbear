@@ -15,6 +15,12 @@ const MAX_NOTES_CHARS: usize = 4000;
 /// How long "Copied" shows after a ⧉ is clicked.
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
 
+struct Hovered {
+    event_id: String,
+    source: &'static str,
+    tip: String,
+}
+
 pub struct DetailsPanel {
     store: Entity<CalendarStore>,
     focus: FocusHandle,
@@ -22,6 +28,9 @@ pub struct DetailsPanel {
     /// fires, and only while that event is still the one shown.
     copied: Option<(String, String)>,
     _clear_copied: Option<Task<()>>,
+    /// The event, the notes (place or notes) and what the link under the
+    /// pointer does, as a browser shows where a link goes.
+    hovered: Option<Hovered>,
     _store_changed: Subscription,
 }
 
@@ -33,6 +42,7 @@ impl DetailsPanel {
             focus: cx.focus_handle(),
             copied: None,
             _clear_copied: None,
+            hovered: None,
             _store_changed: store_changed,
         }
     }
@@ -50,6 +60,40 @@ impl DetailsPanel {
             });
         }));
         cx.notify();
+    }
+
+    /// What `render_notes` calls when the pointer goes onto a link in
+    /// `source`, or off it: a text view only reports leaving its own link,
+    /// so another's is left alone.
+    fn listen_for_hovers(
+        &self,
+        source: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(Option<String>, &mut Window, &mut App) + Send + Sync + 'static {
+        let this = cx.entity().downgrade();
+        move |tip, _, cx| {
+            let _ = this.update(cx, |panel, cx| {
+                match tip {
+                    Some(tip) => {
+                        let Some(event_id) =
+                            panel.store.read(cx).picked().map(|e| e.shown.id.clone())
+                        else {
+                            return;
+                        };
+                        panel.hovered = Some(Hovered {
+                            event_id,
+                            source,
+                            tip,
+                        });
+                    }
+                    None if panel.hovered.as_ref().is_some_and(|h| h.source == source) => {
+                        panel.hovered = None;
+                    }
+                    None => return,
+                }
+                cx.notify();
+            });
+        }
     }
 
     /// What `render_notes` calls when a ⧉ copies something.
@@ -75,6 +119,8 @@ impl Render for DetailsPanel {
         let root = panel_root(&self.focus, "details-panel").capture_action(copy_without_icons);
         let on_copy_in_place = self.listen_for_copies(cx);
         let on_copy_in_notes = self.listen_for_copies(cx);
+        let on_hover_in_place = self.listen_for_hovers("place", cx);
+        let on_hover_in_notes = self.listen_for_hovers("notes", cx);
         let store = self.store.read(cx);
         let Some(event) = store.picked() else {
             return root.child(render_empty_state("Click an event to see it here."));
@@ -164,6 +210,7 @@ impl Render for DetailsPanel {
                     &place,
                     MAX_NOTES_CHARS,
                     on_copy_in_place,
+                    on_hover_in_place,
                 ))
             }))
             .children(link.map(|url| {
@@ -191,26 +238,42 @@ impl Render for DetailsPanel {
                     &notes,
                     MAX_NOTES_CHARS,
                     on_copy_in_notes,
+                    on_hover_in_notes,
                 ))
             });
+        // "Copied" first, then where the hovered link goes, at the bottom
+        // left as a browser shows it. Only for the event they came from.
         let copied = self
             .copied
             .as_ref()
             .filter(|(event_id, _)| *event_id == shown.id)
-            .map(|(_, value)| value.clone());
-        root.child(body).children(copied.map(|value| {
+            .map(|(_, value)| format!("Copied {value}"));
+        let hovered = self
+            .hovered
+            .as_ref()
+            .filter(|hovered| hovered.event_id == shown.id)
+            .map(|hovered| hovered.tip.clone());
+        root.child(body).children(copied.or(hovered).map(|note| {
+            // A row the panel's width, so a long address is cut, not spilled.
             div()
                 .absolute()
                 .bottom(px(12.))
                 .left(px(16.))
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .bg(solid(0x2E3036))
-                .border_1()
-                .border_color(solid(theme::LINE))
-                .text_xs()
-                .child(format!("Copied {value}"))
+                .right(px(16.))
+                .flex()
+                .child(
+                    div()
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(solid(0x2E3036))
+                        .border_1()
+                        .border_color(solid(theme::LINE))
+                        .text_xs()
+                        .truncate()
+                        .child(note),
+                )
         }))
     }
 }

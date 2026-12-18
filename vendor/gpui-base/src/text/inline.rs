@@ -19,7 +19,7 @@ use gpui::{
     App, BorderStyle, Bounds, ClickEvent, CursorStyle, Edges, Element, ElementId,
     ForegroundExecutor, Global, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior,
     Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseClickEvent, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyleRefinement, StyledText, Task,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyleRefinement, StyledText, Task,
     TextAlign, TextLayout, TextRun, TextStyle, Window, point, px, quad, size,
 };
 
@@ -1419,6 +1419,61 @@ impl Element for Inline {
                         hovered_link = updated;
                         cx.notify(current_view);
                     }
+                }
+            });
+        }
+
+        // Tell the text view's hover handler, if it has one, which link the
+        // pointer is over. Its texts share the link last reported, so going
+        // from a link in one paragraph straight to one in the next reports
+        // the new link whichever text hears the move first.
+        if !self.links.is_empty()
+            && let Some(text_view_state) = GlobalState::global(cx).text_view_state()
+            && text_view_state.read(cx).link_hover_handler.is_some()
+        {
+            let owner = Arc::as_ptr(&self.state) as usize;
+            let report = Rc::new({
+                let hitbox = hitbox.clone();
+                let text_layout = text_layout.clone();
+                let links = self.links.clone();
+                move |position: Option<Point<Pixels>>, window: &mut Window, cx: &mut App| {
+                    let url = position
+                        .filter(|_| hitbox.is_hovered(window))
+                        .and_then(|position| {
+                            Self::link_for_position(&text_layout, &links, position)
+                        })
+                        .map(|link| link.url);
+                    let state = text_view_state.read(cx);
+                    let shown = state.hovered_link.as_ref();
+                    let next = match (&url, shown) {
+                        (Some(url), Some((at, shown))) if shown == url => {
+                            (*at != owner).then(|| (Some((owner, url.clone())), false))
+                        }
+                        (Some(url), _) => Some((Some((owner, url.clone())), true)),
+                        (None, Some((at, _))) if *at == owner => Some((None, true)),
+                        (None, _) => None,
+                    };
+                    let Some((hovered, changed)) = next else {
+                        return;
+                    };
+                    let handler = state.link_hover_handler.clone();
+                    text_view_state.update(cx, |state, _| state.hovered_link = hovered);
+                    if changed && let Some(handler) = handler {
+                        handler(url.as_ref(), window, cx);
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let report = report.clone();
+                move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.bubble() {
+                        report(Some(event.position), window, cx);
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                if phase.bubble() {
+                    report(None, window, cx);
                 }
             });
         }

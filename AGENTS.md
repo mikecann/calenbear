@@ -21,6 +21,10 @@ so it can move into Threadbear later.
   Unit tested. This is the part that moves into Threadbear as it is.
 - `eventkit/`: the Mac's calendar store through `src/shim.m` (ARC Objective-C,
   plain C functions returning JSON), as Threadbear does with Apple frameworks.
+- `vendor/gpui-base/`: the kit's base crate, 0.9.0 as published plus
+  `TextView::on_link_hover` (for showing where a link in the notes goes).
+  `git log -p vendor` is the whole fork; keep it on a gpui-kit bump, or drop
+  it once the kit has its own hook.
 - `app/`: the GPUI window. Lifecycles are explicit state types with their
   moves in one place (`access.rs`), not loose flags.
 

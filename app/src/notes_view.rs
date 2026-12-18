@@ -15,11 +15,14 @@ const LINK: u32 = 0x7FA7FF;
 
 /// The notes, ids from `id`, cut after about `max_chars` of text (a pasted
 /// document shouldn't stall a frame). `on_copy` hears each value a ⧉ copied.
+/// `on_hover` hears what the link under the pointer does ("Copy 869 0000
+/// 0001", or its full address), and `None` when the pointer leaves it.
 pub fn render_notes(
     id: impl Into<ElementId>,
     lines: &[NoteLine],
     max_chars: usize,
     on_copy: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
+    on_hover: impl Fn(Option<String>, &mut Window, &mut App) + Send + Sync + 'static,
 ) -> impl IntoElement {
     let mut shown_chars = 0;
     let shown: Vec<NoteLine> = lines
@@ -49,6 +52,17 @@ pub fn render_notes(
                 None => cx.open_url(href),
             }
         })
+        .on_link_hover(move |href, window, cx| {
+            on_hover(href.map(|href| describe_link(href)), window, cx)
+        })
+}
+
+/// What clicking a link in the notes does, for showing while it's hovered.
+pub fn describe_link(href: &str) -> String {
+    match read_copy_link(href) {
+        Some(value) => format!("Copy {value}"),
+        None => href.to_string(),
+    }
 }
 
 /// For the panel showing notes (it's what has the focus when ⌘C comes, so

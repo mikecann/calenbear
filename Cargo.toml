@@ -9,6 +9,8 @@
 [workspace]
 resolver = "2"
 members = ["core", "eventkit", "app"]
+# A copy of a published crate, built as a dependency only (below).
+exclude = ["vendor"]
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
@@ -24,3 +26,11 @@ type_complexity = "allow" # GPUI's callback types are long by nature.
 
 [profile.release]
 lto = "thin"
+
+# gpui-base 0.9.0 as published (the first commit that adds vendor/gpui-base),
+# with TextView::on_link_hover: it tells the app which link the pointer is
+# over, so the Details panel can show where a link in the notes goes. Keep
+# this when bumping gpui-kit, or drop it once the kit has a hook of its own.
+# `git log -p vendor` is the whole fork.
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }

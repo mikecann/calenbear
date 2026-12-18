@@ -164,7 +164,8 @@ static NSString *answer_of(EKParticipant *participant) {
 }
 
 // People and groups on the guest list (rooms and equipment left out):
-// [{name, email, answer, optional, organizer, is_me}].
+// [{name, email, answer, optional, organizer, is_me}]. Flags as @YES/@NO:
+// @(a == b) is an int, which the JSON writes as 0 or 1, not a boolean.
 static NSArray *guests_of(EKEvent *event) {
   NSMutableArray *out = [NSMutableArray array];
   NSURL *organizer = event.organizer.URL;
@@ -178,9 +179,9 @@ static NSArray *guests_of(EKEvent *event) {
       @"name" : or_null(guest.name),
       @"email" : or_null(email_of(guest)),
       @"answer" : answer_of(guest),
-      @"optional" : @(guest.participantRole == EKParticipantRoleOptional),
-      @"organizer" : @(organizer != nil && [guest.URL isEqual:organizer]),
-      @"is_me" : @(guest.isCurrentUser),
+      @"optional" : (guest.participantRole == EKParticipantRoleOptional ? @YES : @NO),
+      @"organizer" : (organizer != nil && [guest.URL isEqual:organizer] ? @YES : @NO),
+      @"is_me" : (guest.isCurrentUser ? @YES : @NO),
     }];
   }
   return out;

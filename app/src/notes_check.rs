@@ -1,0 +1,82 @@
+//! `CALENBEAR_NOTES_CHECK=<file>`: reads every event from 90 days back to 90
+//! days ahead, draws its notes and place as Details would, and writes how
+//! many links came out and what went wrong to `<file>` as JSON, then quits.
+//! Counts only, never a title or a word of the notes, so an agent can check
+//! real invites read right without seeing them (see CLAUDE.md). Launch it
+//! through `open` so it runs as Calenbear, with its calendar access.
+
+use std::io::Write as _;
+
+use calenbear_core::{find_note_problems, parse_notes, NoteProblems};
+use calenbear_eventkit::{list_events, read_access_status, AccessStatus};
+
+const DAYS_EACH_WAY: i64 = 90;
+
+pub fn run(out: &std::path::Path) {
+    let report = match build_report() {
+        Ok(report) => report,
+        Err(error) => serde_json::json!({ "error": error }),
+    };
+    let written = std::fs::write(out, report.to_string());
+    if let Err(error) = written {
+        let _ = writeln!(
+            std::io::stderr(),
+            "couldn't write {}: {error}",
+            out.display()
+        );
+    }
+}
+
+fn build_report() -> Result<serde_json::Value, String> {
+    if read_access_status() != AccessStatus::Granted {
+        return Err("no calendar access".into());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let span = DAYS_EACH_WAY * 24 * 3600;
+    let events = list_events(now - span, now + span).map_err(|e| e.to_string())?;
+    let mut total = NoteProblems::default();
+    let mut with_notes = 0;
+    let mut with_addresses_but_no_links = 0;
+    let mut with_problems = 0;
+    for event in &events {
+        let texts: Vec<&str> = [event.notes.as_deref(), event.location.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if texts.is_empty() {
+            continue;
+        }
+        with_notes += 1;
+        let mut problems = NoteProblems::default();
+        for text in &texts {
+            let found = find_note_problems(&parse_notes(text));
+            problems.links += found.links;
+            problems.unlinked_addresses += found.unlinked_addresses;
+            problems.leftover_tags += found.leftover_tags;
+            problems.leftover_entities += found.leftover_entities;
+        }
+        let has_address = texts
+            .iter()
+            .any(|t| t.contains("http://") || t.contains("https://"));
+        if has_address && problems.links == 0 {
+            with_addresses_but_no_links += 1;
+        }
+        if problems.unlinked_addresses + problems.leftover_tags + problems.leftover_entities > 0 {
+            with_problems += 1;
+        }
+        total.links += problems.links;
+        total.unlinked_addresses += problems.unlinked_addresses;
+        total.leftover_tags += problems.leftover_tags;
+        total.leftover_entities += problems.leftover_entities;
+    }
+    Ok(serde_json::json!({
+        "events": events.len(),
+        "events_with_notes_or_place": with_notes,
+        "links": total.links,
+        "unlinked_addresses": total.unlinked_addresses,
+        "leftover_tags": total.leftover_tags,
+        "leftover_entities": total.leftover_entities,
+        "events_with_problems": with_problems,
+        "events_with_addresses_but_no_links": with_addresses_but_no_links,
+    }))
+}

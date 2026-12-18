@@ -81,6 +81,46 @@ pub fn shorten_link(href: &str) -> String {
     }
 }
 
+/// What went wrong drawing some notes, as counts only: the check that runs
+/// on real calendars (`CALENBEAR_NOTES_CHECK`) reports these, so nobody
+/// has to see the notes to know they read right.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoteProblems {
+    pub links: usize,
+    /// Web addresses shown as plain text instead of a link.
+    pub unlinked_addresses: usize,
+    /// HTML tags (`<br>`, `</p>`) shown as text.
+    pub leftover_tags: usize,
+    /// Entities (`&amp;`, `&nbsp;`) shown undecoded.
+    pub leftover_entities: usize,
+}
+
+pub fn find_note_problems(lines: &[NoteLine]) -> NoteProblems {
+    let mut problems = NoteProblems::default();
+    for span in lines.iter().flat_map(|line| &line.spans) {
+        if span.link.is_some() {
+            problems.links += 1;
+            continue;
+        }
+        let text = span.text.as_str();
+        problems.unlinked_addresses +=
+            text.matches("http://").count() + text.matches("https://").count();
+        problems.leftover_tags += text
+            .match_indices('<')
+            .filter(|(at, _)| {
+                let after = &text[at + 1..];
+                after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/')
+                    && after.contains('>')
+            })
+            .count();
+        problems.leftover_entities += ["&amp;", "&nbsp;", "&lt;", "&gt;", "&quot;", "&#"]
+            .iter()
+            .map(|entity| text.matches(entity).count())
+            .sum::<usize>();
+    }
+    problems
+}
+
 fn looks_like_html(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     [
@@ -795,6 +835,28 @@ mod tests {
     fn styles_and_unsafe_links_are_dropped() {
         let raw = "<style>p{color:red}</style><p>Hi <a href=\"javascript:alert(1)\">there</a></p>";
         assert_eq!(parse_notes(raw), vec![paragraph(vec![plain("Hi there")])]);
+    }
+
+    #[test]
+    fn problems_are_counted_not_shown() {
+        let fine = parse_notes("<p>See https://a.example/x &amp; <b>b</b></p>");
+        assert_eq!(
+            find_note_problems(&fine),
+            NoteProblems {
+                links: 1,
+                ..NoteProblems::default()
+            }
+        );
+        let broken = vec![paragraph(vec![plain("go to https://a.example <br> &amp;")])];
+        assert_eq!(
+            find_note_problems(&broken),
+            NoteProblems {
+                links: 0,
+                unlinked_addresses: 1,
+                leftover_tags: 1,
+                leftover_entities: 1,
+            }
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 mod access;
 mod demo;
 mod month_load;
+mod notes_check;
 mod notes_view;
 mod panels;
 mod settings;
@@ -25,6 +26,10 @@ use crate::shell::{ClearPick, GoToToday, NextPeriod, PreviousPeriod, Shell};
 actions!(calenbear, [Quit]);
 
 fn main() {
+    if let Some(out) = std::env::var_os("CALENBEAR_NOTES_CHECK") {
+        notes_check::run(std::path::Path::new(&out));
+        return;
+    }
     gpui_kit::application()
         // The dock's icons (close, the panels' own).
         .with_assets(gpui_kit::assets::Assets)

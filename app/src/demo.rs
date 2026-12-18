@@ -1,11 +1,11 @@
-//! A made-up week shaped like real data, for screenshots and checks: two
+//! Made-up calendars shaped like real data, for screenshots and checks: two
 //! Google accounts (a work calendar named after its address, as Google names
 //! them), a double invite, a "busy" shadow of the work account, a declined
 //! meeting, HTML notes as Zoom and Ashby write them, a pile-up of overlaps,
 //! an event past midnight and all-day events over several days.
 
 use calenbear_core::{find_week_start, CalendarEvent, CalendarInfo, CalendarKind, Participation};
-use chrono::{Days, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Days, Local, NaiveDate, TimeZone};
 
 const PERSONAL: &str = "mike@example.com";
 const WORK: &str = "mike@work.example";
@@ -170,21 +170,56 @@ fn list_week() -> Vec<DemoEvent> {
     ]
 }
 
+/// This week in full; the weeks around it a lighter routine, so the Month
+/// panel looks like a real month; and a few fixed dates (Christmas, New
+/// Year, a family holiday over several days).
 pub fn list_demo_events(starts_at: i64, ends_at: i64) -> Vec<CalendarEvent> {
-    let Some(from) = Local.timestamp_opt(starts_at, 0).single() else {
+    let (Some(from), Some(to)) = (
+        Local.timestamp_opt(starts_at, 0).single(),
+        Local
+            .timestamp_opt((ends_at - 1).max(starts_at), 0)
+            .single(),
+    ) else {
         return Vec::new();
     };
-    let monday = find_week_start(from.date_naive());
-    let mut out: Vec<CalendarEvent> = list_week()
+    let (first, last) = (from.date_naive(), to.date_naive());
+    let this_week = find_week_start(Local::now().date_naive());
+    let mut out: Vec<CalendarEvent> = Vec::new();
+    let mut monday = find_week_start(first);
+    while monday <= last {
+        if monday == this_week {
+            out.extend(place_week(monday, "week", list_week()));
+            out.extend(all_day(monday, 0, 3, "work", "Team offsite in Perth"));
+            out.extend(all_day(monday, 4, 1, "holidays", "Last day of school"));
+            out.extend(all_day(monday, 4, 1, "birthdays", "Robin's birthday"));
+        } else {
+            out.extend(place_week(monday, "routine", list_routine_week()));
+        }
+        match monday.checked_add_days(Days::new(7)) {
+            Some(next) => monday = next,
+            None => break,
+        }
+    }
+    out.extend(list_fixed_days(first, last));
+    out.retain(|e| e.ends_at > starts_at && e.starts_at < ends_at);
+    out
+}
+
+fn place_week(
+    monday: NaiveDate,
+    tag: &str,
+    events: Vec<DemoEvent>,
+) -> impl Iterator<Item = CalendarEvent> + '_ {
+    events
         .into_iter()
         .enumerate()
-        .filter_map(|(index, e)| {
+        .filter_map(move |(index, e)| {
             let date = monday.checked_add_days(Days::new(e.day))?;
             let start = Local
                 .from_local_datetime(&date.and_hms_opt(e.start.0, e.start.1, 0)?)
                 .earliest()?;
             Some(CalendarEvent {
-                id: format!("demo-{monday}-{index}"),
+                id: format!("demo-{tag}-{monday}-{index}"),
                 invite_uid: e.uid.map(str::to_string),
                 calendar_id: e.calendar.into(),
                 title: e.title.into(),
@@ -197,12 +232,43 @@ pub fn list_demo_events(starts_at: i64, ends_at: i64) -> Vec<CalendarEvent> {
                 participation: e.participation,
             })
         })
-        .collect();
-    out.extend(all_day(monday, 0, 3, "work", "Team offsite in Perth"));
-    out.extend(all_day(monday, 4, 1, "holidays", "Last day of school"));
-    out.extend(all_day(monday, 4, 1, "birthdays", "Robin's birthday"));
-    out.retain(|e| e.ends_at > starts_at && e.starts_at < ends_at);
-    out
+}
+
+/// An ordinary week: the things that happen every week.
+fn list_routine_week() -> Vec<DemoEvent> {
+    let meet = "Join with Google Meet: https://meet.google.com/abc-defg-hij";
+    vec![
+        timed(0, (7, 30), 45, "family", "School drop off"),
+        timed(0, (9, 0), 30, "work", "Team sync"),
+        timed(0, (16, 0), 60, "me", "Squash"),
+        with_notes(timed(2, (9, 0), 30, "work", "Team sync"), None, meet),
+        with_notes(timed(2, (16, 0), 30, "work", "1:1 with Alex"), None, meet),
+        timed(3, (6, 30), 60, "me", "Gym"),
+        timed(4, (9, 0), 30, "work", "Team sync"),
+        timed(6, (17, 30), 30, "family", "Recycling bins"),
+    ]
+}
+
+/// Holidays and the like on fixed dates, in any year shown.
+fn list_fixed_days(first: NaiveDate, last: NaiveDate) -> Vec<CalendarEvent> {
+    let fixed: [(u32, u32, u64, &str, &str); 6] = [
+        (12, 25, 1, "holidays", "Christmas Day"),
+        (12, 26, 1, "holidays", "Boxing Day"),
+        (12, 27, 4, "family", "Margaret River holiday"),
+        (12, 31, 1, "south-west", "Countdown Festival"),
+        (1, 1, 1, "holidays", "New Year's Day"),
+        (1, 26, 1, "holidays", "Australia Day"),
+    ];
+    (first.year()..=last.year())
+        .flat_map(|year| {
+            fixed
+                .iter()
+                .filter_map(move |(month, day, days, calendar, title)| {
+                    let date = NaiveDate::from_ymd_opt(year, *month, *day)?;
+                    all_day(date, 0, *days, calendar, title)
+                })
+        })
+        .collect()
 }
 
 fn all_day(

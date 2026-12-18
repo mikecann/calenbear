@@ -1,0 +1,155 @@
+//! The Details panel: the event last clicked in any panel.
+
+use calenbear_core::{notes_to_plain_text, Participation};
+use gpui_kit::*;
+
+use crate::panels::{panel_root, render_empty_state};
+use crate::store::CalendarStore;
+use crate::theme::{self, solid};
+use crate::ui::{find_event_link, format_when, is_web_address, name_link, TipText};
+
+/// Notes longer than this are cut: a pasted document shouldn't stall a frame.
+const MAX_NOTES_CHARS: usize = 4000;
+
+pub struct DetailsPanel {
+    store: Entity<CalendarStore>,
+    focus: FocusHandle,
+    _store_changed: Subscription,
+}
+
+impl DetailsPanel {
+    pub fn new(store: Entity<CalendarStore>, cx: &mut Context<Self>) -> Self {
+        let store_changed = cx.observe(&store, |_, _, cx| cx.notify());
+        Self {
+            store,
+            focus: cx.focus_handle(),
+            _store_changed: store_changed,
+        }
+    }
+}
+
+impl Focusable for DetailsPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for DetailsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = panel_root(&self.focus, "details-panel");
+        let store = self.store.read(cx);
+        let Some(event) = store.picked() else {
+            return root.child(render_empty_state("Click an event to see it here."));
+        };
+        let shown = &event.shown;
+        let notes = shown
+            .notes
+            .as_deref()
+            .map(notes_to_plain_text)
+            .filter(|n| !n.is_empty());
+        let link = find_event_link(shown, notes.as_deref());
+        let place = shown
+            .location
+            .clone()
+            .filter(|l| !l.trim().is_empty() && !is_web_address(l));
+        let answer = match event.participation {
+            Participation::Accepted => Some("Going"),
+            Participation::Tentative => Some("Maybe"),
+            Participation::Pending => Some("Not answered yet"),
+            Participation::Declined => Some("Declined"),
+            Participation::NotInvited => None,
+        };
+        let calendars: Vec<AnyElement> = event
+            .calendar_ids
+            .iter()
+            .filter_map(|id| store.find_calendar(id))
+            .map(|calendar| {
+                let account =
+                    (calendar.account != calendar.title).then(|| calendar.account.clone());
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .size(px(8.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(solid(calendar.color)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().truncate().child(calendar.title.clone()))
+                            .children(account.map(|account| {
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(solid(theme::FAINT))
+                                    .child(account)
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let section = |label: &'static str| {
+            div()
+                .mt(px(16.))
+                .mb(px(4.))
+                .text_xs()
+                .text_color(solid(theme::FAINT))
+                .child(label)
+        };
+        let body = div()
+            .id("details-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(16.))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shown.title.clone()),
+            )
+            .child(
+                div()
+                    .mt(px(6.))
+                    .text_color(solid(theme::MUTED))
+                    .child(format_when(shown)),
+            )
+            .children(answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)))
+            .children(place.map(|p| div().mt(px(12.)).child(p)))
+            .children(link.map(|url| {
+                let open = url.clone();
+                let label = name_link(&url);
+                div()
+                    .id("open-link")
+                    .mt(px(14.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(7.))
+                    .bg(solid(0x2B4FA8))
+                    .text_color(solid(0xFFFFFF))
+                    .cursor_pointer()
+                    .hover(|b| b.bg(solid(0x3460C4)))
+                    .tooltip(move |_, cx| cx.new(|_| TipText(url.clone())).into())
+                    .on_click(move |_, _, cx| cx.open_url(&open))
+                    .child(label)
+            }))
+            .child(section("Calendars"))
+            .child(div().flex().flex_col().gap(px(6.)).children(calendars))
+            .children(notes.map(|notes| {
+                div().child(section("Notes")).child(
+                    div()
+                        .text_color(solid(theme::MUTED))
+                        .child(notes.chars().take(MAX_NOTES_CHARS).collect::<String>()),
+                )
+            }));
+        root.child(body)
+    }
+}

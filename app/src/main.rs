@@ -1,54 +1,86 @@
-//! Calenbear: every calendar on the Mac in one week view, with an invite
-//! sent to two of your addresses shown once.
+//! Calenbear: every calendar on the Mac, with an invite sent to two of your
+//! addresses shown once, in panels you arrange: Week, Month, Upcoming and
+//! Details.
 
 mod access;
-mod calendar_view;
 mod demo;
+mod month_load;
+mod panels;
 mod settings;
+mod shell;
 mod source;
+mod store;
 mod theme;
+mod ui;
 mod window_zoom;
 
+use std::rc::Rc;
+
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-use crate::calendar_view::{CalendarView, CloseDetails, GoToToday, NextWeek, PreviousWeek};
+use crate::shell::{ClearPick, GoToToday, NextPeriod, PreviousPeriod, Shell};
 
 actions!(calenbear, [Quit]);
 
 fn main() {
-    gpui_kit::application().run(|cx| {
-        gpui_kit::init(cx);
-        cx.bind_keys([
-            KeyBinding::new("left", PreviousWeek, None),
-            KeyBinding::new("right", NextWeek, None),
-            KeyBinding::new("t", GoToToday, None),
-            KeyBinding::new("escape", CloseDetails, None),
-            KeyBinding::new("cmd-q", Quit, None),
-        ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus([Menu::new("Calenbear").items([MenuItem::action("Quit Calenbear", Quit)])]);
-        let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
-        let opened = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Calenbear".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.), px(14.))),
-                }),
-                // The top bars move and zoom the window themselves
-                // (calendar_view.rs, move_or_zoom_window), as Threadbear's do.
-                app_owns_titlebar_drag: true,
-                window_min_size: Some(size(px(760.), px(480.))),
-                app_id: Some("calenbear".into()),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| CalendarView::new(window, cx)),
-        );
-        if opened.is_err() {
-            cx.quit();
-        }
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        // The dock's icons (close, the panels' own).
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            use_calenbear_colours(cx);
+            cx.bind_keys([
+                KeyBinding::new("left", PreviousPeriod, None),
+                KeyBinding::new("right", NextPeriod, None),
+                KeyBinding::new("t", GoToToday, None),
+                KeyBinding::new("escape", ClearPick, None),
+                KeyBinding::new("cmd-q", Quit, None),
+            ]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.set_menus(
+                [Menu::new("Calenbear").items([MenuItem::action("Quit Calenbear", Quit)])],
+            );
+            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            let opened = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Calenbear".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(12.), px(14.))),
+                    }),
+                    // The sidebar's top and the dock's bars move and zoom the
+                    // window themselves, and a panel's bar must get its press
+                    // before AppKit takes it as a title bar drag.
+                    app_owns_titlebar_drag: true,
+                    window_min_size: Some(size(px(760.), px(480.))),
+                    app_id: Some("calenbear".into()),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Shell::new(window, cx)),
+            );
+            if opened.is_err() {
+                cx.quit();
+            }
+            cx.activate(true);
+        });
+}
+
+/// Dark, in Calenbear's own colours, which the dock's bars and tabs read
+/// from the kit's theme.
+fn use_calenbear_colours(cx: &mut App) {
+    let hex = |colour: u32| SharedString::from(format!("#{colour:06x}"));
+    let theme = Theme::global_mut(cx);
+    let mut dark = (*theme.dark_theme).clone();
+    dark.colors.background = Some(hex(theme::WINDOW));
+    dark.colors.sidebar = Some(hex(theme::SIDEBAR));
+    dark.colors.foreground = Some(hex(theme::TEXT));
+    dark.colors.muted_foreground = Some(hex(theme::MUTED));
+    dark.colors.border = Some(hex(theme::LINE));
+    dark.colors.popover = Some(hex(0x24262B));
+    dark.colors.primary = Some(hex(theme::ACCENT));
+    theme.dark_theme = Rc::new(dark);
+    Theme::change(ThemeMode::Dark, None, cx);
 }

@@ -1,0 +1,354 @@
+//! What every panel shares: whether Calenbear can read the calendars, the
+//! calendars and which are hidden, events read a month at a time, and the
+//! picked event. Panels ask for the dates they show; the store reads the
+//! months those cover, once, and again when the calendars change.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Duration;
+
+use calenbear_core::{
+    get_local_midnight, list_visible_events, CalendarEvent, CalendarInfo, MergedEvent,
+};
+use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
+use futures::channel::{mpsc, oneshot};
+use futures::StreamExt;
+use gpui_kit::*;
+
+use crate::access::{transition_access, Access, AccessEvent};
+use crate::month_load::{transition_month, MonthLoad, MonthLoadEvent};
+use crate::settings::Settings;
+use crate::source::Source;
+use crate::theme;
+
+/// Calendar changes come in bursts; one reload per burst.
+const CHANGE_SETTLE: Duration = Duration::from_millis(300);
+/// How often the panels redraw for the time passing (the now line, "in 5
+/// min").
+const CLOCK_TICK: Duration = Duration::from_secs(30);
+
+/// A month, by its first day.
+type MonthKey = NaiveDate;
+
+/// Something a panel or the window should react to.
+pub enum StoreEvent {
+    /// An event was picked: the Details panel should show.
+    Picked,
+    /// A day was picked in the Month panel: a Week panel should show it.
+    ShowWeekOf(NaiveDate),
+}
+
+pub struct CalendarStore {
+    source: Source,
+    access: Access,
+    settings: Settings,
+    calendars: Vec<CalendarInfo>,
+    months: BTreeMap<MonthKey, MonthLoad>,
+    /// Every month a panel has asked for, read once access is granted and
+    /// again whenever the calendars change.
+    wanted: BTreeSet<MonthKey>,
+    next_generation: u64,
+    picked: Option<MergedEvent>,
+    reads: Vec<Task<()>>,
+    background_tasks: Vec<Task<()>>,
+}
+
+impl EventEmitter<StoreEvent> for CalendarStore {}
+
+impl CalendarStore {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let source = Source::from_env();
+        let mut store = Self {
+            source,
+            access: Access::Checking,
+            settings: Settings::load(),
+            calendars: Vec::new(),
+            months: BTreeMap::new(),
+            wanted: BTreeSet::new(),
+            next_generation: 0,
+            picked: None,
+            reads: Vec::new(),
+            background_tasks: Vec::new(),
+        };
+        let status = match source {
+            Source::Mac => calenbear_eventkit::read_access_status(),
+            Source::Demo => calenbear_eventkit::AccessStatus::Granted,
+        };
+        store.move_access(AccessEvent::StatusRead(status), cx);
+        store.tick_clock(cx);
+        store
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
+    }
+
+    fn move_access(&mut self, event: AccessEvent, cx: &mut Context<Self>) {
+        let Ok(next) = transition_access(self.access, event) else {
+            return;
+        };
+        self.access = next;
+        if next == Access::Granted {
+            self.watch_calendar_changes(cx);
+            self.read_everything(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn ask_for_access(&mut self, cx: &mut Context<Self>) {
+        if transition_access(self.access, AccessEvent::AskClicked).is_err() {
+            return;
+        }
+        self.move_access(AccessEvent::AskClicked, cx);
+        let (answer_tx, answer_rx) = oneshot::channel();
+        calenbear_eventkit::request_access(move |granted| {
+            let _ = answer_tx.send(granted);
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let granted = answer_rx.await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.move_access(AccessEvent::Answered { granted }, cx)
+            });
+        });
+        self.background_tasks.push(task);
+    }
+
+    /// Redraws every panel now and then, for the time passing.
+    fn tick_clock(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(CLOCK_TICK).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        });
+        self.background_tasks.push(task);
+    }
+
+    /// Reads everything again whenever the calendar store changes (a sync,
+    /// an edit in another app), once per burst of changes.
+    fn watch_calendar_changes(&mut self, cx: &mut Context<Self>) {
+        if self.source != Source::Mac {
+            return;
+        }
+        let (changed_tx, mut changed_rx) = mpsc::unbounded::<()>();
+        calenbear_eventkit::watch_changes(move || {
+            let _ = changed_tx.unbounded_send(());
+        });
+        let task = cx.spawn(async move |this, cx| {
+            while changed_rx.next().await.is_some() {
+                cx.background_executor().timer(CHANGE_SETTLE).await;
+                while changed_rx.try_recv().is_ok() {}
+                if this
+                    .update(cx, |this, cx| this.read_everything(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.background_tasks.push(task);
+    }
+
+    fn read_everything(&mut self, cx: &mut Context<Self>) {
+        self.read_calendars(cx);
+        let wanted: Vec<MonthKey> = self.wanted.iter().copied().collect();
+        for month in wanted {
+            self.read_month(month, cx);
+        }
+    }
+
+    fn read_calendars(&mut self, cx: &mut Context<Self>) {
+        let source = self.source;
+        let task = cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { source.list_calendars() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // A failed read keeps the list it had; the months say why.
+                let Ok(mut calendars) = read else { return };
+                calendars.sort_by(|a, b| (&a.account, &a.title).cmp(&(&b.account, &b.title)));
+                if this.settings.note_new_calendars(&calendars) {
+                    this.settings.save();
+                }
+                this.calendars = calendars;
+                cx.notify();
+            });
+        });
+        self.reads.push(task);
+    }
+
+    fn read_month(&mut self, month: MonthKey, cx: &mut Context<Self>) {
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        let started = transition_month(
+            self.months.get(&month),
+            MonthLoadEvent::ReadStarted { generation },
+        );
+        let Ok(state) = started else { return };
+        self.months.insert(month, state);
+        let (starts_at, ends_at) = find_month_bounds(month);
+        let source = self.source;
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { source.list_events(starts_at, ends_at) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let finished = transition_month(
+                    this.months.get(&month),
+                    MonthLoadEvent::ReadFinished { generation, result },
+                );
+                if let Ok(state) = finished {
+                    this.months.insert(month, state);
+                    this.refresh_picked();
+                    cx.notify();
+                }
+            });
+        });
+        // Finished reads drop out as new ones start.
+        self.reads.retain(|t| !t.is_ready());
+        self.reads.push(task);
+        cx.notify();
+    }
+
+    /// Makes sure the months covering `starts_at..ends_at` are read. Panels
+    /// call this whenever the dates they show change.
+    pub fn want_dates(&mut self, starts_at: i64, ends_at: i64, cx: &mut Context<Self>) {
+        for month in list_months_between(starts_at, ends_at) {
+            if self.wanted.insert(month) && self.access == Access::Granted {
+                self.read_month(month, cx);
+            }
+        }
+    }
+
+    /// The events to show between `starts_at` and `ends_at`, from shown
+    /// calendars, double invites merged and fully declined ones left out.
+    pub fn list_visible_between(&self, starts_at: i64, ends_at: i64) -> Vec<MergedEvent> {
+        let hidden = &self.settings.hidden_calendar_ids;
+        let mut seen: HashSet<&str> = HashSet::new();
+        let copies: Vec<CalendarEvent> = list_months_between(starts_at, ends_at)
+            .into_iter()
+            .filter_map(|month| self.months.get(&month))
+            .flat_map(MonthLoad::list_events)
+            .filter(|e| e.starts_at < ends_at && e.ends_at > starts_at)
+            .filter(|e| !hidden.contains(&e.calendar_id))
+            // An event over a month's end is in both months' reads.
+            .filter(|e| seen.insert(e.id.as_str()))
+            .cloned()
+            .collect();
+        list_visible_events(copies)
+    }
+
+    pub fn is_reading_between(&self, starts_at: i64, ends_at: i64) -> bool {
+        list_months_between(starts_at, ends_at)
+            .iter()
+            .any(|month| self.months.get(month).is_none_or(MonthLoad::is_reading))
+    }
+
+    pub fn find_failure_between(&self, starts_at: i64, ends_at: i64) -> Option<&str> {
+        list_months_between(starts_at, ends_at)
+            .iter()
+            .find_map(|month| self.months.get(month)?.find_failure())
+    }
+
+    pub fn calendars(&self) -> &[CalendarInfo] {
+        &self.calendars
+    }
+
+    pub fn find_calendar(&self, id: &str) -> Option<&CalendarInfo> {
+        self.calendars.iter().find(|c| c.id == id)
+    }
+
+    pub fn find_color(&self, calendar_id: &str) -> u32 {
+        self.find_calendar(calendar_id)
+            .map_or(theme::MUTED, |c| c.color)
+    }
+
+    pub fn is_hidden(&self, calendar_id: &str) -> bool {
+        self.settings.hidden_calendar_ids.contains(calendar_id)
+    }
+
+    pub fn toggle_calendar(&mut self, calendar_id: &str, cx: &mut Context<Self>) {
+        let hidden = &mut self.settings.hidden_calendar_ids;
+        if !hidden.remove(calendar_id) {
+            hidden.insert(calendar_id.to_string());
+        }
+        self.settings.save();
+        self.refresh_picked();
+        cx.notify();
+    }
+
+    pub fn picked(&self) -> Option<&MergedEvent> {
+        self.picked.as_ref()
+    }
+
+    pub fn is_picked(&self, event_id: &str) -> bool {
+        self.picked.as_ref().is_some_and(|p| p.shown.id == event_id)
+    }
+
+    pub fn pick(&mut self, event: Option<MergedEvent>, cx: &mut Context<Self>) {
+        let picked_something = event.is_some();
+        self.picked = event;
+        if picked_something {
+            cx.emit(StoreEvent::Picked);
+        }
+        cx.notify();
+    }
+
+    pub fn show_week_of(&mut self, date: NaiveDate, cx: &mut Context<Self>) {
+        cx.emit(StoreEvent::ShowWeekOf(date));
+    }
+
+    /// After a read, the picked event as it now is: changed, merged with
+    /// another copy, or gone (deleted, or its calendar hidden).
+    fn refresh_picked(&mut self) {
+        let Some(picked) = &self.picked else { return };
+        let (starts_at, ends_at) = (
+            picked.shown.starts_at,
+            picked.shown.ends_at.max(picked.shown.starts_at + 1),
+        );
+        if self.is_reading_between(starts_at, ends_at) {
+            return;
+        }
+        let id = picked.shown.id.clone();
+        let calendar_ids = picked.calendar_ids.clone();
+        self.picked = self
+            .list_visible_between(starts_at, ends_at)
+            .into_iter()
+            .find(|e| {
+                e.shown.id == id || e.calendar_ids == calendar_ids && e.shown.starts_at == starts_at
+            });
+    }
+}
+
+/// The first of each month the dates `starts_at..ends_at` touch.
+fn list_months_between(starts_at: i64, ends_at: i64) -> Vec<MonthKey> {
+    let (Some(first), Some(last)) = (
+        Local.timestamp_opt(starts_at, 0).earliest(),
+        Local
+            .timestamp_opt((ends_at - 1).max(starts_at), 0)
+            .earliest(),
+    ) else {
+        return Vec::new();
+    };
+    let mut month = first.date_naive().with_day(1).unwrap_or(first.date_naive());
+    let last = last.date_naive();
+    let mut months = Vec::new();
+    while month <= last {
+        months.push(month);
+        match month.checked_add_months(Months::new(1)) {
+            Some(next) => month = next,
+            None => break,
+        }
+    }
+    months
+}
+
+/// A month's bounds in unix seconds, local midnight to local midnight.
+fn find_month_bounds(month: MonthKey) -> (i64, i64) {
+    let next = month.checked_add_months(Months::new(1)).unwrap_or(month);
+    (
+        get_local_midnight(month, &Local),
+        get_local_midnight(next, &Local),
+    )
+}

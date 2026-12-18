@@ -58,12 +58,17 @@ impl Settings {
 }
 
 fn settings_path() -> Option<PathBuf> {
+    Some(find_settings_folder()?.join("settings.json"))
+}
+
+/// Where Calenbear keeps what it remembers: ~/Library/Application
+/// Support/Calenbear, or `CALENBEAR_SETTINGS_DIR` for checks on made-up data.
+pub fn find_settings_folder() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let folder = match std::env::var_os("CALENBEAR_SETTINGS_DIR") {
+    Some(match std::env::var_os("CALENBEAR_SETTINGS_DIR") {
         Some(folder) => PathBuf::from(folder),
         None => PathBuf::from(home).join("Library/Application Support/Calenbear"),
-    };
-    Some(folder.join("settings.json"))
+    })
 }
 
 #[cfg(test)]

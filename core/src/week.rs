@@ -18,19 +18,24 @@ pub fn find_week_start(date: NaiveDate) -> NaiveDate {
 
 /// The seven days from `week_start`, in the given time zone.
 pub fn list_week_days<Tz: TimeZone>(week_start: NaiveDate, zone: &Tz) -> Vec<DaySpan> {
-    (0..7u64)
-        .filter_map(|offset| week_start.checked_add_days(Days::new(offset)))
+    list_days(week_start, 7, zone)
+}
+
+/// `count` days from `first`, in the given time zone.
+pub fn list_days<Tz: TimeZone>(first: NaiveDate, count: u64, zone: &Tz) -> Vec<DaySpan> {
+    (0..count)
+        .filter_map(|offset| first.checked_add_days(Days::new(offset)))
         .map(|date| DaySpan {
             date,
-            starts_at: local_midnight(date, zone),
-            ends_at: local_midnight(date.succ_opt().unwrap_or(date), zone),
+            starts_at: get_local_midnight(date, zone),
+            ends_at: get_local_midnight(date.succ_opt().unwrap_or(date), zone),
         })
         .collect()
 }
 
 /// Local midnight as unix seconds. Where midnight itself doesn't exist (a
 /// clock change at midnight), the earliest time that day that does.
-fn local_midnight<Tz: TimeZone>(date: NaiveDate, zone: &Tz) -> i64 {
+pub fn get_local_midnight<Tz: TimeZone>(date: NaiveDate, zone: &Tz) -> i64 {
     (0..=3)
         .filter_map(|hour| date.and_hms_opt(hour, 0, 0))
         .find_map(|naive| zone.from_local_datetime(&naive).earliest())

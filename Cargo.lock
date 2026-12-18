@@ -733,6 +733,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "threadbear-dock",
 ]
 
 [[package]]
@@ -6290,6 +6291,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "threadbear-dock"
+version = "0.1.0"
+source = "git+https://github.com/mikecann/threadbear?rev=ca69d750bae472272068f128f8474e75477cb116#ca69d750bae472272068f128f8474e75477cb116"
+dependencies = [
+ "gpui-kit",
+ "objc2 0.6.5",
+ "raw-window-handle",
+ "serde_json",
+ "threadbear-dock-layout",
+]
+
+[[package]]
+name = "threadbear-dock-layout"
+version = "0.1.0"
+source = "git+https://github.com/mikecann/threadbear?rev=ca69d750bae472272068f128f8474e75477cb116#ca69d750bae472272068f128f8474e75477cb116"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

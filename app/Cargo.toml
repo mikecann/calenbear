@@ -15,6 +15,9 @@ calenbear-eventkit = { path = "../eventkit" }
 # The same GPUI as Threadbear's desktop app, so the views can move into it
 # later. Exactly this version: gpui-kit is young.
 gpui-kit = "=0.9.0"
+# BearDock, Threadbear's dockable panels, from Threadbear's repo at a fixed
+# commit, so changes there don't break this build until it's moved on.
+threadbear-dock = { git = "https://github.com/mikecann/threadbear", rev = "ca69d750bae472272068f128f8474e75477cb116" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }

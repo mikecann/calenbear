@@ -1,0 +1,557 @@
+//! The window: the calendars down the left, and the panels (Week, Month,
+//! Upcoming, Details) in a dock beside them, arranged however you drag them
+//! and remembered between launches.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use calenbear_core::CalendarInfo;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use threadbear_dock::{
+    DockContent, DockDrop, DockEdge, DockGroup, DockLayout, DockModel, DockNode, DockOptions,
+    DockSplit, DockView, SplitAxis,
+};
+
+use crate::access::Access;
+use crate::panels::{PanelKind, PanelView};
+use crate::settings::find_settings_folder;
+use crate::store::{CalendarStore, StoreEvent};
+use crate::theme::{self, solid};
+
+actions!(
+    calenbear,
+    [PreviousPeriod, NextPeriod, GoToToday, ClearPick]
+);
+
+const SIDEBAR_WIDTH: f32 = 232.;
+/// The strip under the traffic lights, which moves the window.
+const GRIP_HEIGHT: f32 = 52.;
+const DOCK_BAR_HEIGHT: f32 = 34.;
+
+/// The panel views, by panel id, made the first time the dock draws each.
+type PanelViews = Rc<RefCell<HashMap<String, PanelView>>>;
+
+pub struct Shell {
+    store: Entity<CalendarStore>,
+    model: Entity<DockModel>,
+    dock: Entity<DockView>,
+    panels: PanelViews,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Shell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = cx.new(CalendarStore::new);
+        let model = cx.new(|_| {
+            let mut model = DockModel::new(load_layout().unwrap_or_else(create_starting_layout));
+            model.on_change(|layout, _| save_layout(layout));
+            model
+        });
+        let panels: PanelViews = Rc::default();
+        let content = Rc::new(CalenbearPanels {
+            store: store.clone(),
+            panels: panels.clone(),
+        });
+        let options = DockOptions {
+            header_height: DOCK_BAR_HEIGHT,
+            // The traffic lights are over the sidebar, not a panel.
+            traffic_lights: 0.,
+            // The bars are the window's top edge: a plain drag there moves
+            // the window and a double-click zooms it, as a title bar's
+            // would; holding a moment first picks the panel up.
+            bars_move_window: true,
+            // Dragging over the calendar shouldn't pick a panel up.
+            background_moves_panel: false,
+            accent: Some(solid(theme::ACCENT).into()),
+            ..DockOptions::default()
+        };
+        let dock = cx.new(|cx| DockView::new(model.clone(), content, options, cx));
+        let store_events = cx.subscribe(&store, |this, _, event: &StoreEvent, cx| match event {
+            StoreEvent::Picked => this.show_details(cx),
+            StoreEvent::ShowWeekOf(date) => this.show_week_of(*date, cx),
+        });
+        let store_changed = cx.observe(&store, |_, _, cx| cx.notify());
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            store,
+            model,
+            dock,
+            panels,
+            focus,
+            _subscriptions: vec![store_events, store_changed],
+        }
+    }
+
+    fn list_open_panels(&self, cx: &App) -> Vec<String> {
+        self.model.read(cx).layout().panels()
+    }
+
+    /// Opens another panel of a kind: beside one already open, so two
+    /// Weeks sit side by side, or along the window's edge.
+    fn add_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
+        let open = self.list_open_panels(cx);
+        let id = kind.create_panel_id(&open);
+        let layout = self.model.read(cx).layout();
+        let beside = open
+            .iter()
+            .filter(|p| PanelKind::find_for_panel(p) == Some(kind))
+            .find_map(|p| layout.group_containing(p));
+        let drop = match beside {
+            Some(group) => DockDrop::edge(group.id, DockEdge::Right),
+            None => DockDrop::window(DockEdge::Right),
+        };
+        self.model.update(cx, |model, cx| model.open(&id, drop, cx));
+    }
+
+    fn reset_layout(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| {
+            model.set_layout(create_starting_layout(), cx)
+        });
+    }
+
+    /// Brings the Details panel up for an event just picked.
+    fn show_details(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        if model.is_showing("details") {
+            return;
+        }
+        let layout = model.layout();
+        let drop = if layout.contains("details") {
+            None
+        } else {
+            let under_upcoming = layout
+                .panels()
+                .iter()
+                .filter(|p| PanelKind::find_for_panel(p) == Some(PanelKind::Upcoming))
+                .find_map(|p| layout.group_containing(p))
+                .map(|group| DockDrop::edge(group.id, DockEdge::Bottom));
+            Some(under_upcoming.unwrap_or(DockDrop::window(DockEdge::Right)))
+        };
+        self.model.update(cx, |model, cx| match drop {
+            None => model.select("details", cx),
+            Some(drop) => model.open("details", drop, cx),
+        });
+    }
+
+    /// A day picked in the Month panel: the Week panel last used shows its
+    /// week, opened if there's none.
+    fn show_week_of(&mut self, date: chrono::NaiveDate, cx: &mut Context<Self>) {
+        let open = self.list_open_panels(cx);
+        let week = open
+            .iter()
+            .find(|p| PanelKind::find_for_panel(p) == Some(PanelKind::Week))
+            .cloned();
+        let id = match week {
+            Some(id) => {
+                self.model.update(cx, |model, cx| model.select(&id, cx));
+                id
+            }
+            None => {
+                let id = PanelKind::Week.create_panel_id(&open);
+                self.model.update(cx, |model, cx| {
+                    model.open(&id, DockDrop::window(DockEdge::Left), cx)
+                });
+                id
+            }
+        };
+        let view = find_or_create_panel(&self.panels, &self.store, &id, cx);
+        if let Some(PanelView::Week(week)) = view {
+            week.update(cx, |week, cx| week.show_week_of(date, cx));
+        }
+    }
+
+    /// The panel the arrow keys move: the one with the keyboard focus, or
+    /// else the first Week open.
+    fn find_key_panel(&self, window: &Window, cx: &App) -> Option<PanelView> {
+        let open = self.list_open_panels(cx);
+        let panels = self.panels.borrow();
+        let focused = open.iter().find_map(|id| {
+            let view = panels.get(id)?;
+            view.focus_handle(cx)
+                .contains_focused(window, cx)
+                .then(|| view.clone())
+        });
+        focused.or_else(|| {
+            open.iter()
+                .filter(|p| PanelKind::find_for_panel(p) == Some(PanelKind::Week))
+                .find_map(|id| panels.get(id).cloned())
+        })
+    }
+
+    fn step_key_panel(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.find_key_panel(window, cx) {
+            view.step(step, cx);
+        }
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let access = self.store.read(cx).access();
+        let main = if access == Access::Granted {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(self.dock.clone())
+                .into_any_element()
+        } else {
+            self.render_access_gate(access).into_any_element()
+        };
+        div()
+            .id("calenbear")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &PreviousPeriod, window, cx| {
+                this.step_key_panel(-1, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextPeriod, window, cx| this.step_key_panel(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GoToToday, window, cx| this.step_key_panel(0, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ClearPick, _, cx| {
+                this.store.update(cx, |store, cx| store.pick(None, cx));
+            }))
+            .flex()
+            .flex_row()
+            .size_full()
+            .bg(solid(theme::WINDOW))
+            .text_color(solid(theme::TEXT))
+            .text_sm()
+            .child(self.render_sidebar(cx))
+            .child(main)
+    }
+}
+
+// The sidebar: every calendar by account, each a tick to show or hide it,
+// and buttons to open more panels.
+impl Shell {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let is_granted = store.access() == Access::Granted;
+        let calendars: Vec<CalendarInfo> = store.calendars().to_vec();
+        let mut by_account: BTreeMap<&str, Vec<&CalendarInfo>> = BTreeMap::new();
+        for calendar in &calendars {
+            by_account
+                .entry(calendar.account.as_str())
+                .or_default()
+                .push(calendar);
+        }
+        let groups: Vec<AnyElement> = by_account
+            .into_iter()
+            .map(|(account, calendars)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .mb(px(14.))
+                    .child(
+                        div()
+                            .px(px(6.))
+                            .pb(px(4.))
+                            .text_xs()
+                            .text_color(solid(theme::MUTED))
+                            .truncate()
+                            .child(account.to_string()),
+                    )
+                    .children(
+                        calendars
+                            .into_iter()
+                            .map(|calendar| self.render_calendar_row(calendar, cx)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .w(px(SIDEBAR_WIDTH))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(solid(theme::SIDEBAR))
+            .border_r_1()
+            .border_color(solid(theme::LINE))
+            .child(
+                div()
+                    .id("sidebar-grip")
+                    .h(px(GRIP_HEIGHT))
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, move_or_zoom_window),
+            )
+            .child(
+                div()
+                    .id("sidebar")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(10.))
+                    .overflow_y_scroll()
+                    .children(groups),
+            )
+            .when(is_granted, |sidebar| {
+                sidebar.child(self.render_panel_buttons(cx))
+            })
+    }
+
+    fn render_calendar_row(
+        &self,
+        calendar: &CalendarInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_shown = !self.store.read(cx).is_hidden(&calendar.id);
+        let calendar_id = calendar.id.clone();
+        let tick = div()
+            .size(px(12.))
+            .flex_none()
+            .rounded(px(3.))
+            .border_1()
+            .border_color(solid(calendar.color))
+            .when(is_shown, |tick| tick.bg(solid(calendar.color)));
+        let store = self.store.clone();
+        div()
+            .id(SharedString::from(format!("calendar-{}", calendar.id)))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|row| row.bg(solid(theme::HOVER)))
+            .on_click(move |_, _, cx| {
+                store.update(cx, |store, cx| store.toggle_calendar(&calendar_id, cx));
+            })
+            .child(tick)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(solid(if is_shown { theme::TEXT } else { theme::FAINT }))
+                    .child(calendar.title.clone()),
+            )
+    }
+
+    fn render_panel_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let add_buttons = PanelKind::ADDABLE.map(|kind| {
+            div()
+                .id(SharedString::from(format!("add-{}", kind.name())))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(solid(theme::LINE))
+                .text_xs()
+                .text_color(solid(theme::MUTED))
+                .cursor_pointer()
+                .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_panel(kind, cx)))
+                .child(format!("+ {}", kind.name()))
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .border_t_1()
+            .border_color(solid(theme::LINE))
+            .child(div().flex().flex_wrap().gap(px(6.)).children(add_buttons))
+            .child(
+                div()
+                    .id("reset-layout")
+                    .px(px(2.))
+                    .text_xs()
+                    .text_color(solid(theme::FAINT))
+                    .cursor_pointer()
+                    .hover(|b| b.text_color(solid(theme::MUTED)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_layout(cx)))
+                    .child("Reset layout"),
+            )
+    }
+
+    fn render_access_gate(&self, access: Access) -> impl IntoElement {
+        let (message, button): (&str, Option<(&str, bool)>) = match access {
+            Access::Checking => ("Opening your calendars…", None),
+            Access::NeedsAsking => (
+                "Calenbear shows the calendars on this Mac. Nothing leaves it.",
+                Some(("Allow access", true)),
+            ),
+            Access::Asking => (
+                "Answer macOS's question to carry on.",
+                Some(("Waiting for macOS…", false)),
+            ),
+            Access::Refused => (
+                "Calenbear can't read your calendars. Turn it on in System Settings, Privacy & Security, Calendars.",
+                Some(("Open System Settings", true)),
+            ),
+            Access::Granted => ("", None),
+        };
+        let store = self.store.clone();
+        div()
+            .id("access-gate")
+            .on_mouse_down(MouseButton::Left, move_or_zoom_window)
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(14.))
+            .child(
+                div()
+                    .max_w(px(380.))
+                    .text_center()
+                    .text_color(solid(theme::MUTED))
+                    .child(message),
+            )
+            .children(button.map(|(label, enabled)| {
+                div()
+                    .id("access-button")
+                    .occlude()
+                    .px(px(14.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(solid(if enabled { 0x3A6FF0 } else { theme::HOVER }))
+                    .text_color(solid(if enabled { 0xFFFFFF } else { theme::MUTED }))
+                    .when(enabled, |b| {
+                        b.cursor_pointer().hover(|b| b.bg(solid(0x4A7BFF)))
+                    })
+                    .on_click(move |_, _, cx| match access {
+                        Access::NeedsAsking => {
+                            store.update(cx, |store, cx| store.ask_for_access(cx))
+                        }
+                        Access::Refused => cx.open_url(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+                        ),
+                        _ => {}
+                    })
+                    .child(label)
+            }))
+    }
+}
+
+/// The strip under the traffic lights: drag moves the window, double-click
+/// zooms it, and another puts it back, as a Mac title bar does.
+fn move_or_zoom_window(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    if event.click_count == 2 {
+        crate::window_zoom::toggle_zoom(window, cx);
+    } else {
+        window.start_window_move();
+    }
+}
+
+/// What the dock shows for each panel.
+struct CalenbearPanels {
+    store: Entity<CalendarStore>,
+    panels: PanelViews,
+}
+
+impl DockContent for CalenbearPanels {
+    fn title(&self, panel: &str, _: &App) -> SharedString {
+        match PanelKind::find_for_panel(panel) {
+            Some(kind) => kind.name().into(),
+            None => panel.to_string().into(),
+        }
+    }
+
+    fn icon(&self, panel: &str, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        let kind = PanelKind::find_for_panel(panel)?;
+        Some(
+            svg()
+                .path(kind.icon().path())
+                .size(px(12.))
+                .text_color(solid(theme::MUTED))
+                .into_any_element(),
+        )
+    }
+
+    fn view(&self, panel: &str, ghost: bool, _: &mut Window, cx: &mut App) -> AnyElement {
+        // The ghost that follows a drag is a plain card: the real panel
+        // can only be drawn once a frame.
+        if ghost {
+            return div()
+                .size_full()
+                .bg(solid(theme::WINDOW))
+                .p(px(16.))
+                .text_color(solid(theme::MUTED))
+                .child(self.title(panel, cx))
+                .into_any_element();
+        }
+        match find_or_create_panel(&self.panels, &self.store, panel, cx) {
+            Some(view) => view.to_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+}
+
+fn find_or_create_panel(
+    panels: &PanelViews,
+    store: &Entity<CalendarStore>,
+    panel: &str,
+    cx: &mut App,
+) -> Option<PanelView> {
+    if let Some(view) = panels.borrow().get(panel) {
+        return Some(view.clone());
+    }
+    let kind = PanelKind::find_for_panel(panel)?;
+    let view = PanelView::create(kind, store.clone(), cx);
+    panels.borrow_mut().insert(panel.to_string(), view.clone());
+    Some(view)
+}
+
+/// Week with Month tabbed behind it, Upcoming beside, Details under
+/// Upcoming.
+fn create_starting_layout() -> DockLayout {
+    let group = |id: &str, panels: &[&str]| {
+        DockNode::Group(DockGroup::new(
+            id,
+            panels.iter().map(|p| p.to_string()).collect(),
+            None,
+        ))
+    };
+    DockLayout::new(
+        DockNode::Split(DockSplit::new(
+            "root",
+            SplitAxis::Horizontal,
+            vec![
+                group("main", &["week:1", "month:1"]),
+                DockNode::Split(DockSplit::new(
+                    "side",
+                    SplitAxis::Vertical,
+                    vec![
+                        group("side-top", &["upcoming:1"]),
+                        group("side-bottom", &["details"]),
+                    ],
+                    Some(vec![0.55, 0.45]),
+                )),
+            ],
+            Some(vec![0.7, 0.3]),
+        )),
+        Vec::<String>::new(),
+        Vec::new(),
+    )
+}
+
+fn layout_path() -> Option<std::path::PathBuf> {
+    Some(find_settings_folder()?.join("layout.json"))
+}
+
+fn load_layout() -> Option<DockLayout> {
+    let text = std::fs::read_to_string(layout_path()?).ok()?;
+    let layout: DockLayout = serde_json::from_str(&text).ok()?;
+    // A layout with nothing in it (every panel closed) starts over.
+    (!layout.panels().is_empty()).then_some(layout)
+}
+
+fn save_layout(layout: &DockLayout) {
+    let Some(path) = layout_path() else { return };
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    if let Ok(text) = serde_json::to_string(layout) {
+        let _ = std::fs::write(path, text);
+    }
+}

@@ -142,9 +142,53 @@ static id or_null(NSString *text) {
   return text.length > 0 ? (id)text : (id)[NSNull null];
 }
 
+static NSString *email_of(EKParticipant *participant) {
+  NSURL *url = participant.URL;
+  if ([url.scheme caseInsensitiveCompare:@"mailto"] == NSOrderedSame) {
+    return url.resourceSpecifier.stringByRemovingPercentEncoding ?: url.resourceSpecifier;
+  }
+  return nil;
+}
+
+static NSString *answer_of(EKParticipant *participant) {
+  switch (participant.participantStatus) {
+    case EKParticipantStatusAccepted:
+      return @"Accepted";
+    case EKParticipantStatusDeclined:
+      return @"Declined";
+    case EKParticipantStatusTentative:
+      return @"Tentative";
+    default:
+      return @"Pending";
+  }
+}
+
+// People and groups on the guest list (rooms and equipment left out):
+// [{name, email, answer, optional, organizer, is_me}].
+static NSArray *guests_of(EKEvent *event) {
+  NSMutableArray *out = [NSMutableArray array];
+  NSURL *organizer = event.organizer.URL;
+  for (EKParticipant *guest in event.attendees ?: @[]) {
+    if (guest.participantType == EKParticipantTypeRoom ||
+        guest.participantType == EKParticipantTypeResource ||
+        guest.participantRole == EKParticipantRoleNonParticipant) {
+      continue;
+    }
+    [out addObject:@{
+      @"name" : or_null(guest.name),
+      @"email" : or_null(email_of(guest)),
+      @"answer" : answer_of(guest),
+      @"optional" : @(guest.participantRole == EKParticipantRoleOptional),
+      @"organizer" : @(organizer != nil && [guest.URL isEqual:organizer]),
+      @"is_me" : @(guest.isCurrentUser),
+    }];
+  }
+  return out;
+}
+
 // Every occurrence overlapping [starts_at, ends_at) (unix seconds), in every
 // calendar: [{id, invite_uid, calendar_id, title, starts_at, ends_at, all_day,
-// location, notes, url, participation}]. Run it off the main thread.
+// location, notes, url, participation, guests}]. Run it off the main thread.
 char *calenbear_copy_events_json(double starts_at, double ends_at) {
   @autoreleasepool {
     EKEventStore *store = shared_store();
@@ -169,6 +213,7 @@ char *calenbear_copy_events_json(double starts_at, double ends_at) {
         @"notes" : or_null(event.notes),
         @"url" : or_null(link),
         @"participation" : participation_of(event),
+        @"guests" : guests_of(event),
       }];
     }
     return copy_json(out);

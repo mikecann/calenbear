@@ -32,6 +32,36 @@ pub enum Participation {
     Accepted,
 }
 
+/// Where one guest stands on an invite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum GuestAnswer {
+    // In the order the guest list shows them.
+    Accepted,
+    Tentative,
+    /// Not answered yet, or the calendar doesn't say.
+    Pending,
+    Declined,
+}
+
+/// One entry in an event's guest list. People and groups only: rooms and
+/// equipment are left out by the calendar store reader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    /// As the invite names them; absent when it only has an address.
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub answer: GuestAnswer,
+    /// Invited as optional.
+    #[serde(default)]
+    pub optional: bool,
+    /// Sent the invite.
+    #[serde(default)]
+    pub organizer: bool,
+    /// One of your own addresses.
+    #[serde(default)]
+    pub is_me: bool,
+}
+
 /// One copy of one occurrence of an event, as one calendar holds it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
@@ -51,6 +81,9 @@ pub struct CalendarEvent {
     pub notes: Option<String>,
     pub url: Option<String>,
     pub participation: Participation,
+    /// The guest list, empty for an event with no guests.
+    #[serde(default)]
+    pub guests: Vec<Guest>,
 }
 
 impl CalendarEvent {

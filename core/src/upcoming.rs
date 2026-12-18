@@ -80,6 +80,7 @@ mod tests {
                 notes: None,
                 url: None,
                 participation: Participation::Accepted,
+                guests: Vec::new(),
             },
             calendar_ids: vec!["c".into()],
             participation: Participation::Accepted,

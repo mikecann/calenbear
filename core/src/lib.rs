@@ -1,6 +1,7 @@
 //! Calenbear's calendar logic, free of Apple frameworks and of the UI, so it
 //! can be tested on its own and moved into Threadbear later as it is.
 
+mod guests;
 mod layout;
 mod merge;
 mod model;
@@ -10,9 +11,12 @@ mod now;
 mod upcoming;
 mod week;
 
+pub use guests::{count_guest_answers, format_guest_counts, list_guests, name_guest, GuestCounts};
 pub use layout::{layout_day, PlacedEvent};
 pub use merge::{list_visible_events, merge_duplicate_invites};
-pub use model::{CalendarEvent, CalendarInfo, CalendarKind, MergedEvent, Participation};
+pub use model::{
+    CalendarEvent, CalendarInfo, CalendarKind, Guest, GuestAnswer, MergedEvent, Participation,
+};
 pub use month::{
     find_finished_to_hide, fit_row, list_month_weeks, place_in_lanes, FittedRow, RowSpan,
 };

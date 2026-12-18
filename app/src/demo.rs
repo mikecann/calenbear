@@ -4,7 +4,9 @@
 //! meeting, HTML notes as Zoom and Ashby write them, a pile-up of overlaps,
 //! an event past midnight and all-day events over several days.
 
-use calenbear_core::{find_week_start, CalendarEvent, CalendarInfo, CalendarKind, Participation};
+use calenbear_core::{
+    find_week_start, CalendarEvent, CalendarInfo, CalendarKind, Guest, GuestAnswer, Participation,
+};
 use chrono::{Datelike, Days, Local, NaiveDate, TimeZone};
 
 const PERSONAL: &str = "mike@example.com";
@@ -57,6 +59,133 @@ const ZOOM_NOTES: &str = "This is a Zoom meeting. Click this link to join: <a hr
 
 const MEET_NOTES: &str = "Quarterly planning, bring your numbers.<br><br>Join with Google Meet: https://meet.google.com/abc-defg-hij<br>Or dial: +1 555-0100 PIN: 123&nbsp;456#<br><br>-::~:~::~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~::~:~::-<br>Please do not edit this section.<br>-::~:~::~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~:~::~:~::-";
 
+/// Name, address, answer, and whether they sent the invite.
+type DemoGuest = (&'static str, &'static str, GuestAnswer, bool);
+
+const INTERVIEW_GUESTS: &[DemoGuest] = &[
+    (
+        "Jordan Lee",
+        "jordan@work.example",
+        GuestAnswer::Accepted,
+        true,
+    ),
+    ("", WORK, GuestAnswer::Pending, false),
+    ("", PERSONAL, GuestAnswer::Accepted, false),
+    (
+        "Sam Rivera",
+        "sam.rivera@mail.example",
+        GuestAnswer::Accepted,
+        false,
+    ),
+    (
+        "Alex Chen",
+        "alex@work.example",
+        GuestAnswer::Tentative,
+        false,
+    ),
+    (
+        "Priya Natarajan",
+        "priya@work.example",
+        GuestAnswer::Declined,
+        false,
+    ),
+    (
+        "hiring@work.example",
+        "hiring@work.example",
+        GuestAnswer::Pending,
+        false,
+    ),
+];
+
+const PLANNING_GUESTS: &[DemoGuest] = &[
+    (
+        "Jordan Lee",
+        "jordan@work.example",
+        GuestAnswer::Accepted,
+        true,
+    ),
+    ("", WORK, GuestAnswer::Accepted, false),
+    (
+        "Alex Chen",
+        "alex@work.example",
+        GuestAnswer::Accepted,
+        false,
+    ),
+    (
+        "Priya Natarajan",
+        "priya@work.example",
+        GuestAnswer::Accepted,
+        false,
+    ),
+    (
+        "Morgan Diaz",
+        "morgan@work.example",
+        GuestAnswer::Tentative,
+        false,
+    ),
+    (
+        "Riley Park",
+        "riley@work.example",
+        GuestAnswer::Pending,
+        false,
+    ),
+    (
+        "Casey Nguyen",
+        "casey@work.example",
+        GuestAnswer::Pending,
+        false,
+    ),
+    (
+        "Taylor Brooks",
+        "taylor@work.example",
+        GuestAnswer::Declined,
+        false,
+    ),
+    (
+        "Jamie Fox",
+        "jamie@work.example",
+        GuestAnswer::Accepted,
+        false,
+    ),
+    (
+        "Drew Ellis",
+        "drew@work.example",
+        GuestAnswer::Accepted,
+        false,
+    ),
+    (
+        "Quinn Adams",
+        "quinn@work.example",
+        GuestAnswer::Pending,
+        false,
+    ),
+    ("Eng team", "eng@work.example", GuestAnswer::Pending, false),
+];
+
+/// Each copy marks only the address it was sent to as you, as calendars do.
+fn list_demo_guests(guests: &[DemoGuest], calendar: &str) -> Vec<Guest> {
+    let mine = if calendar.starts_with("work") {
+        WORK
+    } else {
+        PERSONAL
+    };
+    guests
+        .iter()
+        .map(|&(name, email, answer, organizer)| Guest {
+            name: Some(name.to_string()).filter(|name| !name.is_empty()),
+            email: Some(email.to_string()),
+            answer,
+            optional: email == "hiring@work.example",
+            organizer,
+            is_me: email == mine,
+        })
+        .collect()
+}
+
+fn with_guests(event: DemoEvent, guests: &'static [DemoGuest]) -> DemoEvent {
+    DemoEvent { guests, ..event }
+}
+
 struct DemoEvent {
     day: u64,
     start: (u32, u32),
@@ -65,6 +194,7 @@ struct DemoEvent {
     title: &'static str,
     uid: Option<&'static str>,
     participation: Participation,
+    guests: &'static [DemoGuest],
     location: Option<&'static str>,
     notes: Option<&'static str>,
 }
@@ -84,6 +214,7 @@ const fn timed(
         title,
         uid: None,
         participation: Participation::NotInvited,
+        guests: &[],
         location: None,
         notes: None,
     }
@@ -126,33 +257,42 @@ fn list_week() -> Vec<DemoEvent> {
             "uid-offsite",
             Participation::Declined,
         ),
-        with_notes(
-            invite(
-                timed(2, (13, 0), 60, "work", "Quarterly planning"),
-                "uid-plan",
-                Participation::Accepted,
+        with_guests(
+            with_notes(
+                invite(
+                    timed(2, (13, 0), 60, "work", "Quarterly planning"),
+                    "uid-plan",
+                    Participation::Accepted,
+                ),
+                None,
+                MEET_NOTES,
             ),
-            None,
-            MEET_NOTES,
+            PLANNING_GUESTS,
         ),
         timed(2, (17, 30), 60, "family", "Evening walk"),
-        with_notes(
-            invite(
-                timed(3, (8, 0), 45, "work", interview),
-                "uid-interview",
-                Participation::Pending,
+        with_guests(
+            with_notes(
+                invite(
+                    timed(3, (8, 0), 45, "work", interview),
+                    "uid-interview",
+                    Participation::Pending,
+                ),
+                zoom,
+                ZOOM_NOTES,
             ),
-            zoom,
-            ZOOM_NOTES,
+            INTERVIEW_GUESTS,
         ),
-        with_notes(
-            invite(
-                timed(3, (8, 0), 45, "me", interview),
-                "uid-interview",
-                Participation::Accepted,
+        with_guests(
+            with_notes(
+                invite(
+                    timed(3, (8, 0), 45, "me", interview),
+                    "uid-interview",
+                    Participation::Accepted,
+                ),
+                zoom,
+                ZOOM_NOTES,
             ),
-            zoom,
-            ZOOM_NOTES,
+            INTERVIEW_GUESTS,
         ),
         timed(3, (8, 0), 45, "work-busy", "busy"),
         timed(3, (13, 30), 60, "me", "Exercise"),
@@ -230,6 +370,7 @@ fn place_week(
                 notes: e.notes.map(str::to_string),
                 url: None,
                 participation: e.participation,
+                guests: list_demo_guests(e.guests, e.calendar),
             })
         })
 }
@@ -298,5 +439,6 @@ fn all_day(
         notes: None,
         url: None,
         participation: Participation::NotInvited,
+        guests: Vec::new(),
     })
 }

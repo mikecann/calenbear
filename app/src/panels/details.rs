@@ -1,9 +1,12 @@
 //! The Details panel: the event last clicked in any panel.
 
-use calenbear_core::{list_note_links, parse_notes, Participation};
+use std::rc::Rc;
+
+use calenbear_core::{list_guests, list_note_links, parse_notes, Participation};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::guests_view::render_guests;
 use crate::notes_view::{copy_without_icons, render_notes};
 use crate::panels::{panel_root, render_empty_state};
 use crate::store::CalendarStore;
@@ -31,6 +34,8 @@ pub struct DetailsPanel {
     /// The event, the notes (place or notes) and what the link under the
     /// pointer does, as a browser shows where a link goes.
     hovered: Option<Hovered>,
+    /// The event whose whole guest list is open ("Show all").
+    all_guests_for: Option<String>,
     _store_changed: Subscription,
 }
 
@@ -43,6 +48,7 @@ impl DetailsPanel {
             copied: None,
             _clear_copied: None,
             hovered: None,
+            all_guests_for: None,
             _store_changed: store_changed,
         }
     }
@@ -121,12 +127,16 @@ impl Render for DetailsPanel {
         let on_copy_in_notes = self.listen_for_copies(cx);
         let on_hover_in_place = self.listen_for_hovers("place", cx);
         let on_hover_in_notes = self.listen_for_hovers("notes", cx);
+        let on_copy_guest: Rc<dyn Fn(String, &mut Window, &mut App)> =
+            Rc::new(self.listen_for_copies(cx));
+        let this = cx.entity().downgrade();
         let store = self.store.read(cx);
         let Some(event) = store.picked() else {
             return root.child(render_empty_state("Click an event to see it here."));
         };
         let shown = &event.shown;
         let notes = shown.notes.as_deref().map(parse_notes).unwrap_or_default();
+        let guests = list_guests(&shown.guests);
         let link = find_event_link(shown, list_note_links(&notes));
         let place = shown
             .location
@@ -232,6 +242,21 @@ impl Render for DetailsPanel {
             }))
             .child(section("Calendars"))
             .child(div().flex().flex_col().gap(px(6.)).children(calendars))
+            .when(guests.iter().any(|guest| !guest.is_me), |body| {
+                let event_id = shown.id.clone();
+                let show_all = self.all_guests_for.as_ref() == Some(&shown.id);
+                body.child(section("Guests")).child(render_guests(
+                    &guests,
+                    show_all,
+                    on_copy_guest,
+                    move |_, cx| {
+                        let _ = this.update(cx, |panel, cx| {
+                            panel.all_guests_for = Some(event_id.clone());
+                            cx.notify();
+                        });
+                    },
+                ))
+            })
             .when(!notes.is_empty(), |body| {
                 body.child(section("Notes")).child(render_notes(
                     "notes",

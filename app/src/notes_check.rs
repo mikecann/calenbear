@@ -8,7 +8,8 @@
 use std::io::Write as _;
 
 use calenbear_core::{
-    find_note_problems, list_html_tags, notes_to_html, parse_notes, NoteProblems, COPY_SCHEME,
+    find_note_problems, list_guests, list_html_tags, list_visible_events, notes_to_html,
+    parse_notes, GuestAnswer, NoteProblems, Participation, COPY_SCHEME,
 };
 use calenbear_eventkit::{list_events, read_access_status, AccessStatus};
 
@@ -90,7 +91,45 @@ fn build_report() -> Result<serde_json::Value, String> {
         total.leftover_tags += problems.leftover_tags;
         total.leftover_entities += problems.leftover_entities;
     }
+    // Guest lists, as Details shows them (merged, then listed).
+    let mut guests = GuestCheck::default();
+    for event in &events {
+        let listed = list_guests(&event.guests);
+        if listed.is_empty() {
+            continue;
+        }
+        guests.events_with_guests += 1;
+        guests.guests += listed.len();
+        guests.answered += listed
+            .iter()
+            .filter(|g| g.answer != GuestAnswer::Pending)
+            .count();
+        guests.unnamed += listed
+            .iter()
+            .filter(|g| g.name.is_none() && g.email.is_none())
+            .count();
+        guests.address_only += listed.iter().filter(|g| g.name.is_none()).count();
+        if listed.iter().any(|g| g.organizer) {
+            guests.with_organizer += 1;
+        }
+        if event.participation != Participation::NotInvited && !listed.iter().any(|g| g.is_me) {
+            guests.invited_but_me_missing += 1;
+        }
+    }
+    for event in list_visible_events(events.clone()) {
+        if event.shown.guests.iter().filter(|g| g.is_me).count() > 1 {
+            guests.shown_with_both_addresses_marked += 1;
+        }
+    }
     Ok(serde_json::json!({
+        "events_with_guests": guests.events_with_guests,
+        "guests": guests.guests,
+        "guests_answered": guests.answered,
+        "guests_without_name_or_address": guests.unnamed,
+        "guests_shown_by_address": guests.address_only,
+        "events_with_an_organizer": guests.with_organizer,
+        "events_invited_but_not_on_guest_list": guests.invited_but_me_missing,
+        "double_invites_marking_both_your_addresses": guests.shown_with_both_addresses_marked,
         "events": events.len(),
         "events_with_notes_or_place": with_notes,
         "links": total.links,
@@ -101,4 +140,16 @@ fn build_report() -> Result<serde_json::Value, String> {
         "events_with_addresses_but_no_links": with_addresses_but_no_links,
         "events_whose_html_is_off": markdown_mismatches,
     }))
+}
+
+#[derive(Default)]
+struct GuestCheck {
+    events_with_guests: usize,
+    guests: usize,
+    answered: usize,
+    unnamed: usize,
+    address_only: usize,
+    with_organizer: usize,
+    invited_but_me_missing: usize,
+    shown_with_both_addresses_marked: usize,
 }

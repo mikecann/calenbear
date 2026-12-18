@@ -4,6 +4,7 @@
 
 mod access;
 mod demo;
+mod guests_view;
 mod month_load;
 mod notes_check;
 mod notes_view;

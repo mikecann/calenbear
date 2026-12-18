@@ -67,14 +67,40 @@ fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
     title_a == title_b || is_busy_block(&title_a) || is_busy_block(&title_b)
 }
 
-fn fold_copy_into(existing: &mut MergedEvent, copy: CalendarEvent) {
+fn fold_copy_into(existing: &mut MergedEvent, mut copy: CalendarEvent) {
     existing.participation = existing.participation.max(copy.participation);
     let copy_is_better = is_better_copy(&copy, &existing.shown);
     if copy_is_better {
+        share_guest_list(&mut copy, &existing.shown);
         existing.calendar_ids.insert(0, copy.calendar_id.clone());
         existing.shown = copy;
     } else {
+        share_guest_list(&mut existing.shown, &copy);
         existing.calendar_ids.push(copy.calendar_id);
+    }
+}
+
+/// Each copy of an invite sent to two of your addresses marks only its own
+/// address as you; the copy shown marks both. A copy without a guest list
+/// (a free/busy shadow) takes the other's.
+fn share_guest_list(shown: &mut CalendarEvent, other: &CalendarEvent) {
+    if shown.guests.is_empty() {
+        shown.guests = other.guests.clone();
+        return;
+    }
+    for me in other.guests.iter().filter(|guest| guest.is_me) {
+        let Some(email) = me.email.as_deref() else {
+            continue;
+        };
+        for guest in &mut shown.guests {
+            if guest
+                .email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(email))
+            {
+                guest.is_me = true;
+            }
+        }
     }
 }
 
@@ -120,6 +146,7 @@ mod tests {
             notes: None,
             url: None,
             participation: Participation::NotInvited,
+            guests: Vec::new(),
         }
     }
 
@@ -137,6 +164,37 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].shown.id, "w1", "the copy with the link is shown");
         assert_eq!(merged[0].calendar_ids, vec!["convex", "gmail"]);
+    }
+
+    #[test]
+    fn the_shown_copy_marks_both_of_your_addresses() {
+        use crate::model::{Guest, GuestAnswer};
+        let guests = |me: &str| -> Vec<Guest> {
+            ["boss@x.example", "me@home.example", "me@work.example"]
+                .into_iter()
+                .map(|email| Guest {
+                    name: None,
+                    email: Some(email.into()),
+                    answer: GuestAnswer::Accepted,
+                    optional: false,
+                    organizer: false,
+                    is_me: email == me,
+                })
+                .collect()
+        };
+        let mut personal = with_uid(event("p1", "gmail", "Interview", 100, 200), "uid-1");
+        personal.guests = guests("me@home.example");
+        let mut work = with_uid(event("w1", "convex", "Interview", 100, 200), "uid-1");
+        work.guests = guests("me@work.example");
+        let merged = merge_duplicate_invites(vec![personal, work]);
+        let mine: Vec<_> = merged[0]
+            .shown
+            .guests
+            .iter()
+            .filter(|g| g.is_me)
+            .filter_map(|g| g.email.as_deref())
+            .collect();
+        assert_eq!(mine, ["me@home.example", "me@work.example"]);
     }
 
     #[test]

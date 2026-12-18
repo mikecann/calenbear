@@ -14,7 +14,6 @@ mod source;
 mod store;
 mod theme;
 mod ui;
-mod window_zoom;
 
 use std::rc::Rc;
 

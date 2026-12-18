@@ -17,15 +17,11 @@ calenbear-eventkit = { path = "../eventkit" }
 gpui-kit = "=0.9.0"
 # BearDock, Threadbear's dockable panels, from Threadbear's repo at a fixed
 # commit, so changes there don't break this build until it's moved on.
-threadbear-dock = { git = "https://github.com/mikecann/threadbear", rev = "ca69d750bae472272068f128f8474e75477cb116" }
+threadbear-dock = { git = "https://github.com/mikecann/threadbear", rev = "975af0ce2839267cbe3f9c3050bb49d856f6ac91" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The window's NSWindow, for zooming it and putting it back (window_zoom.rs).
-# The versions GPUI itself uses.
-objc2 = "=0.6.5"
-raw-window-handle = "=0.6.2"
 
 [lints]
 workspace = true

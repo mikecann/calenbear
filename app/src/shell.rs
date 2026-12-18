@@ -434,10 +434,11 @@ impl Shell {
 }
 
 /// The strip under the traffic lights: drag moves the window, double-click
-/// zooms it, and another puts it back, as a Mac title bar does.
+/// zooms it, and another puts it back, as a Mac title bar does. The dock's
+/// zoom, so this and the panels' bars agree on whether it's zoomed.
 fn move_or_zoom_window(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     if event.click_count == 2 {
-        crate::window_zoom::toggle_zoom(window, cx);
+        threadbear_dock::platform::toggle_zoom(window, cx);
     } else {
         window.start_window_move();
     }

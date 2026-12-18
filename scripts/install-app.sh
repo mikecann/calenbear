@@ -7,6 +7,7 @@
 #   scripts/install-app.sh --no-open  build and install only (reopens it,
 #                                     in the background, if it was running)
 #   scripts/install-app.sh --demo     also open a copy on made-up data
+#   scripts/install-app.sh --force    install even over a newer build
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,6 +20,19 @@ for arg in "$@"; do
 done
 
 cd "$root"
+
+# Two threads can install from different checkouts. Refuse to put an older
+# build over a newer one: the installed commit has to be in this one's
+# history. --force skips the check.
+installed="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' /Applications/Calenbear.app/Contents/Info.plist 2>/dev/null || true)"
+if [[ " $* " != *" --force "* ]] && [ -n "$installed" ] \
+  && git cat-file -e "$installed^{commit}" 2>/dev/null \
+  && ! git merge-base --is-ancestor "$installed" HEAD; then
+  echo "Not installing: /Applications has $installed, which this checkout ($(git rev-parse --short HEAD)) doesn't include." >&2
+  echo "Rebase onto main first, or pass --force." >&2
+  exit 1
+fi
+
 taskpolicy -b cargo build --release -p calenbear
 
 out="$root/dist/Calenbear.app"

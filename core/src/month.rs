@@ -112,6 +112,39 @@ pub fn fit_row(spans: &[RowSpan], lanes: &[usize], room: usize) -> FittedRow {
     FittedRow { shown, more }
 }
 
+/// Which spans to leave out of a row so `day` fits in `room` lines, taking
+/// `finished` ones first in the order given: on a full today, what's done
+/// makes way for what's still to come. Leaves nothing out when it fits, or
+/// when there's no room at all.
+pub fn find_finished_to_hide(
+    spans: &[RowSpan],
+    finished: &[bool],
+    day: usize,
+    room: usize,
+) -> Vec<bool> {
+    let mut hidden = vec![false; spans.len()];
+    if room == 0 {
+        return hidden;
+    }
+    loop {
+        let kept: Vec<RowSpan> = spans
+            .iter()
+            .zip(&hidden)
+            .filter(|(_, hidden)| !**hidden)
+            .map(|(span, _)| *span)
+            .collect();
+        let fitted = fit_row(&kept, &place_in_lanes(&kept), room);
+        if fitted.more.get(day).copied().unwrap_or(0) == 0 {
+            return hidden;
+        }
+        let next = (0..spans.len()).find(|i| finished[*i] && !hidden[*i] && spans[*i].covers(day));
+        match next {
+            Some(i) => hidden[i] = true,
+            None => return hidden,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +218,32 @@ mod tests {
         let fitted = fit_row(&spans, &place_in_lanes(&spans), 0);
         assert_eq!(fitted.shown, vec![false]);
         assert_eq!(fitted.more[3], 1);
+    }
+
+    #[test]
+    fn a_full_today_hides_finished_events_first() {
+        // Friday has five timed things and three are done.
+        let spans = [span(4, 4); 5];
+        let finished = [true, true, true, false, false];
+        // Two have to go for the rest to fit, the earliest first.
+        let hidden = find_finished_to_hide(&spans, &finished, 4, 3);
+        assert_eq!(hidden, vec![true, true, false, false, false]);
+        // With room for four, only the earliest has to go.
+        let hidden = find_finished_to_hide(&spans, &finished, 4, 4);
+        assert_eq!(hidden, vec![true, false, false, false, false]);
+    }
+
+    #[test]
+    fn nothing_is_hidden_when_it_fits_or_nothing_is_finished() {
+        let spans = [span(4, 4); 3];
+        assert_eq!(
+            find_finished_to_hide(&spans, &[true; 3], 4, 3),
+            vec![false; 3]
+        );
+        let spans = [span(4, 4); 5];
+        assert_eq!(
+            find_finished_to_hide(&spans, &[false; 5], 4, 3),
+            vec![false; 5]
+        );
     }
 }

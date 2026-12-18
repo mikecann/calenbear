@@ -447,6 +447,7 @@ impl WeekPanel {
             event.participation,
             Participation::Pending | Participation::Tentative
         );
+        let is_done = event.shown.ends_at <= Local::now().timestamp();
         let fill = match (is_picked, is_unanswered) {
             (true, _) => 0x80,
             (false, true) => 0x24,
@@ -508,6 +509,8 @@ impl WeekPanel {
             .text_xs()
             .text_color(lifted(color))
             .cursor_pointer()
+            // Finished events fade, so what's left of the day stands out.
+            .when(is_done && !is_picked, |b| b.opacity(0.45))
             .on_click(move |_, _, cx| {
                 store.update(cx, |store, cx| store.pick(Some(picked.clone()), cx));
             })

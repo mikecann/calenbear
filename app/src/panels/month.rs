@@ -3,8 +3,9 @@
 //! full. Clicking a day shows its week in a Week panel.
 
 use calenbear_core::{
-    fit_row, get_local_midnight, list_month_weeks, list_week_days, place_in_lanes, DaySpan,
-    MergedEvent, RowSpan,
+    find_day_progress, find_finished_to_hide, find_next_up, fit_row, format_starts_in,
+    get_local_midnight, list_month_weeks, list_week_days, place_in_lanes, DaySpan, MergedEvent,
+    RowSpan,
 };
 use chrono::{Datelike, Days, Local, Months, NaiveDate, TimeZone};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +23,8 @@ const LINE_HEIGHT: f32 = 19.;
 const DAY_SECONDS: i64 = 24 * 3600;
 /// Day columns narrower than this leave the start time off timed events.
 const MIN_WIDTH_WITH_TIME: f32 = 96.;
+/// Narrower than this, the next event's "in 42m" would squeeze out its title.
+const MIN_WIDTH_WITH_STARTS_IN: f32 = 150.;
 
 pub struct MonthPanel {
     store: Entity<CalendarStore>,
@@ -39,6 +42,14 @@ struct RowItem<'a> {
     span: RowSpan,
     /// A bar across its days (all-day or a day or more long), not a line.
     is_bar: bool,
+}
+
+/// Where an event stands against the clock.
+enum Timing {
+    Done,
+    /// Today's next event (or the one going now), with "in 42m" or "now".
+    NextUp(String),
+    Later,
 }
 
 impl MonthPanel {
@@ -209,7 +220,20 @@ impl MonthPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let days = list_week_days(week, &Local);
-        let items = list_row_items(visible, &days);
+        let now = Local::now().timestamp();
+        let today_index = days.iter().position(|day| day.date == today);
+        let mut items = list_row_items(visible, &days);
+        // On a full today, finished events make way for what's still to come.
+        if let Some(today_index) = today_index {
+            let spans: Vec<RowSpan> = items.iter().map(|item| item.span).collect();
+            let finished: Vec<bool> = items
+                .iter()
+                .map(|item| !item.is_bar && item.event.shown.ends_at <= now)
+                .collect();
+            let mut hidden =
+                find_finished_to_hide(&spans, &finished, today_index, room).into_iter();
+            items.retain(|_| !hidden.next().unwrap_or(false));
+        }
         let spans: Vec<RowSpan> = items.iter().map(|item| item.span).collect();
         let lanes = place_in_lanes(&spans);
         let fitted = fit_row(&spans, &lanes, room);
@@ -226,20 +250,49 @@ impl MonthPanel {
                     .map(|item| store.find_color(&item.event.shown.calendar_id))
             })
             .collect();
+        // Today's timed lines, so the next one can be pointed out.
+        let todays: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.is_bar && Some(item.span.first_day) == today_index)
+            .map(|(index, _)| index)
+            .collect();
+        let times: Vec<(i64, i64)> = todays
+            .iter()
+            .map(|index| {
+                (
+                    items[*index].event.shown.starts_at,
+                    items[*index].event.shown.ends_at,
+                )
+            })
+            .collect();
+        let next_up = find_next_up(&times, now).and_then(|n| todays.get(n).copied());
         let squares: Vec<AnyElement> = days
             .iter()
             .zip(dots)
             .map(|(day, dot)| {
-                self.render_day_square(day.date, today, dot)
+                let progress = (day.date == today).then(|| find_day_progress(day, now));
+                self.render_day_square(day.date, today, dot, progress)
                     .into_any_element()
             })
             .collect();
         let drawn: Vec<AnyElement> = items
             .iter()
+            .enumerate()
             .zip(&lanes)
             .zip(&fitted.shown)
             .filter(|(_, shown)| **shown && !is_compact)
-            .map(|((item, lane), _)| self.render_item(item, *lane, cx).into_any_element())
+            .map(|(((index, item), lane), _)| {
+                let shown = &item.event.shown;
+                let timing = if Some(index) == next_up {
+                    Timing::NextUp(format_starts_in(shown.starts_at, now))
+                } else if shown.ends_at <= now {
+                    Timing::Done
+                } else {
+                    Timing::Later
+                };
+                self.render_item(item, *lane, timing, cx).into_any_element()
+            })
             .collect();
         let more: Vec<AnyElement> = fitted
             .more
@@ -269,6 +322,7 @@ impl MonthPanel {
         date: NaiveDate,
         today: NaiveDate,
         dot: Option<u32>,
+        progress: Option<f32>,
     ) -> impl IntoElement {
         let is_today = date == today;
         let is_this_month = date.month() == self.month.month();
@@ -278,12 +332,30 @@ impl MonthPanel {
             date.day().to_string()
         };
         let store = self.store.clone();
+        // How far through today it is, as a thin bar along the top.
+        let progress_bar = progress.map(|progress| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(2.))
+                .bg(faded(0xFFFFFF, 0x0D))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(progress))
+                        .bg(solid(theme::ACCENT)),
+                )
+        });
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .border_l_1()
             .border_color(solid(theme::LINE))
             .when(is_today, |square| square.bg(faded(0xFFFFFF, 0x06)))
+            .children(progress_bar)
             .child(
                 div()
                     .flex()
@@ -325,7 +397,14 @@ impl MonthPanel {
             )
     }
 
-    fn render_item(&self, item: &RowItem, lane: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_item(
+        &self,
+        item: &RowItem,
+        lane: usize,
+        timing: Timing,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_done = matches!(timing, Timing::Done);
         let store = self.store.read(cx);
         let event = item.event;
         let color = store.find_color(&event.shown.calendar_id);
@@ -356,6 +435,7 @@ impl MonthPanel {
                     .flex()
                     .items_center()
                     .rounded(px(4.))
+                    .when(is_done, |bar| bar.opacity(0.45))
                     .bg(faded(color, if is_picked { 0x80 } else { 0x40 }))
                     .text_xs()
                     .text_color(lifted(color))
@@ -369,6 +449,12 @@ impl MonthPanel {
                 .single()
                 .map(format_clock)
                 .filter(|_| shows_time);
+            let is_next = matches!(timing, Timing::NextUp(_));
+            let shows_starts_in = f32::from(self.size.width) / 7. >= MIN_WIDTH_WITH_STARTS_IN;
+            let starts_in = match timing {
+                Timing::NextUp(label) => shows_starts_in.then_some(label),
+                Timing::Done | Timing::Later => None,
+            };
             line.child(
                 div()
                     .size_full()
@@ -377,23 +463,42 @@ impl MonthPanel {
                     .items_center()
                     .gap(px(5.))
                     .rounded(px(4.))
+                    .when(is_next, |l| l.bg(faded(theme::ACCENT, 0x1F)))
                     .when(is_picked, |l| l.bg(faded(color, 0x50)))
                     .hover(|l| l.bg(solid(theme::HOVER)))
                     .text_xs()
+                    .when(is_done, |l| l.text_color(solid(theme::FAINT)))
                     .child(
-                        div()
-                            .size(px(7.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(solid(color)),
+                        // Finished events keep a hollow dot in their colour.
+                        div().size(px(7.)).flex_none().rounded_full().map(|dot| {
+                            if is_done {
+                                dot.border(px(1.5)).border_color(faded(color, 0x88))
+                            } else {
+                                dot.bg(solid(color))
+                            }
+                        }),
                     )
                     .children(time.map(|time| {
                         div()
                             .flex_none()
-                            .text_color(solid(theme::MUTED))
+                            .text_color(solid(if is_done { theme::FAINT } else { theme::MUTED }))
                             .child(time)
                     }))
-                    .child(div().min_w_0().truncate().child(event.shown.title.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(is_next, |t| t.font_weight(FontWeight::SEMIBOLD))
+                            .child(event.shown.title.clone()),
+                    )
+                    .children(starts_in.map(|label| {
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(solid(theme::ACCENT))
+                            .child(label)
+                    })),
             )
         }
     }

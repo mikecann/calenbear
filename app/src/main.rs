@@ -7,6 +7,7 @@ mod demo;
 mod settings;
 mod source;
 mod theme;
+mod window_zoom;
 
 use gpui_kit::*;
 
@@ -35,6 +36,9 @@ fn main() {
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.), px(14.))),
                 }),
+                // The top bars move and zoom the window themselves
+                // (calendar_view.rs, move_or_zoom_window), as Threadbear's do.
+                app_owns_titlebar_drag: true,
                 window_min_size: Some(size(px(760.), px(480.))),
                 app_id: Some("calenbear".into()),
                 ..Default::default()

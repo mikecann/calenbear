@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use calenbear_core::{
-    find_week_start, layout_day, list_visible_events, list_week_days, CalendarEvent, CalendarInfo,
-    DaySpan, MergedEvent, Participation,
+    find_week_start, layout_day, list_visible_events, list_week_days, notes_to_plain_text,
+    CalendarEvent, CalendarInfo, DaySpan, MergedEvent, Participation,
 };
 use chrono::{Datelike, Days, Local, NaiveDate, TimeZone, Timelike};
 use futures::channel::{mpsc, oneshot};
@@ -17,14 +17,30 @@ use gpui_kit::*;
 use crate::access::{transition_access, Access, AccessEvent};
 use crate::settings::Settings;
 use crate::source::Source;
-use crate::theme::{self, faded, lifted, solid};
+use crate::theme::{self, faded, lifted, solid, tinted};
 
 actions!(calenbear, [PreviousWeek, NextWeek, GoToToday, CloseDetails]);
 
 const HOUR_HEIGHT: f32 = 48.;
 const GUTTER_WIDTH: f32 = 52.;
+/// One line of text in an event box.
+const EVENT_LINE_HEIGHT: f32 = 15.;
+/// Narrower than this, an event's title stays on one line: wrapping would
+/// break its words.
+const MIN_WRAPPING_WIDTH: f32 = 64.;
+
+/// How big an event's box is drawn, in pixels.
+#[derive(Clone, Copy)]
+struct BoxShape {
+    height: f32,
+    width: f32,
+    /// Whether it has the day to itself, nothing beside or over it.
+    is_full_width: bool,
+}
 const SIDEBAR_WIDTH: f32 = 232.;
 const DETAILS_WIDTH: f32 = 300.;
+/// The bar along the top, under and beside the traffic lights.
+const TOP_BAR_HEIGHT: f32 = 52.;
 const ALL_DAY_ROW_HEIGHT: f32 = 22.;
 /// The shortest an event is drawn, so it's still readable and clickable.
 const MIN_EVENT_MINUTES: u32 = 20;
@@ -278,7 +294,16 @@ impl CalendarView {
 }
 
 impl Render for CalendarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let details_open = self
+            .selected
+            .as_deref()
+            .is_some_and(|id| self.visible.iter().any(|e| e.shown.id == id));
+        let day_width = (f32::from(window.viewport_size().width)
+            - SIDEBAR_WIDTH
+            - GUTTER_WIDTH
+            - if details_open { DETAILS_WIDTH } else { 0. })
+            / 7.;
         let main = div()
             .flex()
             .flex_col()
@@ -287,7 +312,7 @@ impl Render for CalendarView {
             .h_full()
             .child(self.render_toolbar(cx))
             .child(match self.access {
-                Access::Granted => self.render_week(cx).into_any_element(),
+                Access::Granted => self.render_week(day_width, cx).into_any_element(),
                 _ => self.render_access_gate(cx).into_any_element(),
             });
         div()
@@ -341,17 +366,30 @@ impl CalendarView {
                 )
         });
         div()
-            .id("sidebar")
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
             .h_full()
+            .flex()
+            .flex_col()
             .bg(solid(theme::SIDEBAR))
             .border_r_1()
             .border_color(solid(theme::LINE))
-            .pt(px(52.))
-            .px(px(10.))
-            .overflow_y_scroll()
-            .children(groups)
+            .child(
+                div()
+                    .id("sidebar-grip")
+                    .h(px(TOP_BAR_HEIGHT))
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, move_or_zoom_window),
+            )
+            .child(
+                div()
+                    .id("sidebar")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(10.))
+                    .overflow_y_scroll()
+                    .children(groups),
+            )
     }
 
     fn render_calendar_row(
@@ -406,10 +444,12 @@ impl CalendarView {
         };
         let is_loading = matches!(self.load, WeekLoad::Loading { .. });
         div()
+            .id("toolbar")
+            .on_mouse_down(MouseButton::Left, move_or_zoom_window)
             .flex()
             .flex_none()
             .items_center()
-            .h(px(52.))
+            .h(px(TOP_BAR_HEIGHT))
             .px(px(16.))
             .gap(px(10.))
             .border_b_1()
@@ -462,6 +502,8 @@ impl CalendarView {
     ) -> impl IntoElement {
         div()
             .id(id)
+            // Its own click, not the bar's drag behind it.
+            .occlude()
             .px(px(10.))
             .py(px(4.))
             .rounded(px(6.))
@@ -475,6 +517,16 @@ impl CalendarView {
                 cx.listener(move |this, _: &ClickEvent, window, cx| on_press(this, window, cx)),
             )
             .child(label)
+    }
+}
+
+/// The bar along the top: drag moves the window, double-click zooms it, and
+/// another puts it back, as a Mac title bar does.
+fn move_or_zoom_window(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    if event.click_count == 2 {
+        crate::window_zoom::toggle_zoom(window, cx);
+    } else {
+        window.start_window_move();
     }
 }
 
@@ -543,7 +595,7 @@ impl CalendarView {
 
 // The week: day headings, all-day events, then the hours.
 impl CalendarView {
-    fn render_week(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_week(&self, day_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let today = Local::now().date_naive();
         let headings = div()
             .flex()
@@ -591,7 +643,7 @@ impl CalendarView {
                 .flex_1()
                 .min_h_0()
                 .children(self.render_all_day_row(cx))
-                .child(self.render_hours(today, cx))
+                .child(self.render_hours(today, day_width, cx))
                 .into_any_element(),
         };
         div()
@@ -633,6 +685,9 @@ impl CalendarView {
                     div()
                         .w(px(GUTTER_WIDTH))
                         .flex_none()
+                        .flex()
+                        .justify_end()
+                        .pr(px(8.))
                         .pt(px(4.))
                         .text_xs()
                         .text_color(solid(theme::FAINT))
@@ -679,7 +734,12 @@ impl CalendarView {
             .child(div().truncate().child(event.shown.title.clone()))
     }
 
-    fn render_hours(&self, today: NaiveDate, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_hours(
+        &self,
+        today: NaiveDate,
+        day_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let gutter = div()
             .relative()
             .w(px(GUTTER_WIDTH))
@@ -697,7 +757,7 @@ impl CalendarView {
         let columns = self
             .days
             .iter()
-            .map(|day| self.render_day_column(day, day.date == today, cx));
+            .map(|day| self.render_day_column(day, day.date == today, day_width, cx));
         div()
             .id("hours")
             .flex_1()
@@ -718,6 +778,7 @@ impl CalendarView {
         &self,
         day: &DaySpan,
         is_today: bool,
+        day_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let timed: Vec<&MergedEvent> = self.visible.iter().filter(|e| !e.shown.all_day).collect();
@@ -739,14 +800,22 @@ impl CalendarView {
             let event = timed[p.index];
             let top = p.start_minute as f32 / 60. * HOUR_HEIGHT;
             let height = (p.end_minute - p.start_minute) as f32 / 60. * HOUR_HEIGHT;
+            let shape = BoxShape {
+                height,
+                width: p.width * day_width - 2.,
+                is_full_width: p.width > 0.99,
+            };
+            // A frame in the window's colour keeps stacked boxes apart.
             div()
                 .absolute()
                 .top(px(top))
                 .h(px(height))
-                .left(relative(p.column as f32 / p.column_count as f32))
-                .w(relative(1. / p.column_count as f32))
+                .left(relative(p.left))
+                .w(relative(p.width))
                 .p(px(1.))
-                .child(self.render_event_box(event, height, cx))
+                .rounded(px(6.))
+                .bg(solid(theme::WINDOW))
+                .child(self.render_event_box(event, shape, cx))
         });
         let now_line = is_today.then(|| {
             let now = Local::now();
@@ -775,7 +844,7 @@ impl CalendarView {
     fn render_event_box(
         &self,
         event: &MergedEvent,
-        height: f32,
+        shape: BoxShape,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let color = self.find_color(&event.shown.calendar_id);
@@ -796,23 +865,41 @@ impl CalendarView {
             .skip(1)
             .map(|id| self.find_color(id))
             .collect();
+        // Titles wrap rather than shrinking to "Desi…", unless the box is
+        // too narrow for whole words. The time goes underneath when there's
+        // a line to spare, and a box sharing its hour gives that line to
+        // the title first.
+        let lines = ((shape.height - 6.) / EVENT_LINE_HEIGHT).floor().max(1.) as usize;
+        let wraps = shape.width >= MIN_WRAPPING_WIDTH;
+        let shows_time = lines >= 3 || (lines == 2 && (shape.is_full_width || !wraps));
+        let title_lines = if shows_time { lines - 1 } else { lines };
         let title_row = div()
             .flex()
-            .items_center()
+            .items_start()
             .gap(px(4.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .line_height(px(EVENT_LINE_HEIGHT))
+                    .map(|title| {
+                        if wraps {
+                            title.line_clamp(title_lines)
+                        } else {
+                            title.truncate()
+                        }
+                    })
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(event.shown.title.clone()),
             )
-            .children(
-                other_calendars
-                    .into_iter()
-                    .map(|c| div().size(px(6.)).flex_none().rounded_full().bg(solid(c))),
-            );
+            .children(other_calendars.into_iter().map(|c| {
+                div()
+                    .mt(px(4.))
+                    .size(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(solid(c))
+            }));
         div()
             .id(SharedString::from(format!("event-{id}")))
             .size_full()
@@ -820,7 +907,7 @@ impl CalendarView {
             .rounded(px(5.))
             .border_l(px(3.))
             .border_color(solid(color))
-            .bg(faded(color, fill))
+            .bg(tinted(color, fill))
             .px(px(5.))
             .py(px(2.))
             .text_xs()
@@ -831,10 +918,11 @@ impl CalendarView {
                 cx.notify();
             }))
             .child(title_row)
-            .when(height >= 44., |b| {
+            .when(shows_time, |b| {
                 b.child(
                     div()
                         .opacity(0.8)
+                        .line_height(px(EVENT_LINE_HEIGHT))
                         .truncate()
                         .child(format_time_range(&event.shown)),
                 )
@@ -848,12 +936,21 @@ impl CalendarView {
         let selected = self.selected.as_deref()?;
         let event = self.visible.iter().find(|e| e.shown.id == selected)?;
         let shown = &event.shown;
+        let notes = shown
+            .notes
+            .as_deref()
+            .map(notes_to_plain_text)
+            .filter(|n| !n.is_empty());
         let link = [&shown.url, &shown.location]
             .into_iter()
             .flatten()
-            .find(|text| text.starts_with("https://") || text.starts_with("http://"))
-            .cloned();
-        let place = shown.location.clone().filter(|l| Some(l) != link.as_ref());
+            .find(|text| is_web_address(text))
+            .cloned()
+            .or_else(|| notes.as_deref().and_then(find_meeting_link));
+        let place = shown
+            .location
+            .clone()
+            .filter(|l| !l.trim().is_empty() && !is_web_address(l));
         let answer = match event.participation {
             Participation::Accepted => Some("Going"),
             Participation::Tentative => Some("Maybe"),
@@ -866,110 +963,195 @@ impl CalendarView {
             .iter()
             .filter_map(|id| self.find_calendar(id))
             .map(|calendar| {
+                let account =
+                    (calendar.account != calendar.title).then(|| calendar.account.clone());
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.))
                     .child(
                         div()
+                            .mt(px(6.))
                             .size(px(8.))
                             .flex_none()
                             .rounded_full()
                             .bg(solid(calendar.color)),
                     )
-                    .child(div().min_w_0().truncate().child(calendar.title.clone()))
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
                             .min_w_0()
-                            .truncate()
-                            .text_color(solid(theme::FAINT))
-                            .child(calendar.account.clone()),
+                            .child(div().truncate().child(calendar.title.clone()))
+                            .children(account.map(|account| {
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(solid(theme::FAINT))
+                                    .child(account)
+                            })),
                     )
             });
         let section = |label: &'static str| {
             div()
-                .mt(px(14.))
+                .mt(px(16.))
                 .mb(px(4.))
                 .text_xs()
                 .text_color(solid(theme::FAINT))
                 .child(label)
         };
+        let top_bar = div()
+            .id("details-bar")
+            .on_mouse_down(MouseButton::Left, move_or_zoom_window)
+            .h(px(TOP_BAR_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .px(px(10.))
+            .border_b_1()
+            .border_color(solid(theme::LINE))
+            .child(
+                div()
+                    .id("close-details")
+                    .occlude()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .text_color(solid(theme::MUTED))
+                    .cursor_pointer()
+                    .hover(|b| b.bg(solid(theme::HOVER)))
+                    .tooltip(|_, cx| cx.new(|_| Tip("Close (Esc)")).into())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.selected = None;
+                        cx.notify();
+                    }))
+                    .child("×"),
+            );
+        let body = div()
+            .id("details-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(16.))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(shown.title.clone()),
+            )
+            .child(
+                div()
+                    .mt(px(6.))
+                    .text_color(solid(theme::MUTED))
+                    .child(format_when(shown)),
+            )
+            .children(answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)))
+            .children(place.map(|p| div().mt(px(12.)).child(p)))
+            .children(link.map(|url| {
+                let open = url.clone();
+                let label = name_link(link_host(&url));
+                div()
+                    .id("open-link")
+                    .mt(px(14.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(7.))
+                    .bg(solid(0x2B4FA8))
+                    .text_color(solid(0xFFFFFF))
+                    .cursor_pointer()
+                    .hover(|b| b.bg(solid(0x3460C4)))
+                    .tooltip(move |_, cx| cx.new(|_| TipText(url.clone())).into())
+                    .on_click(move |_, _, cx| cx.open_url(&open))
+                    .child(label)
+            }))
+            .child(section("Calendars"))
+            .child(div().flex().flex_col().gap(px(6.)).children(calendars))
+            .children(notes.map(|notes| {
+                div().child(section("Notes")).child(
+                    div()
+                        .text_color(solid(theme::MUTED))
+                        .child(notes.chars().take(4000).collect::<String>()),
+                )
+            }));
         Some(
             div()
-                .id("details")
                 .w(px(DETAILS_WIDTH))
                 .flex_none()
                 .h_full()
+                .flex()
+                .flex_col()
                 .bg(solid(theme::SIDEBAR))
                 .border_l_1()
                 .border_color(solid(theme::LINE))
-                .p(px(16.))
-                .pt(px(18.))
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(shown.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("close-details")
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .text_color(solid(theme::MUTED))
-                                .cursor_pointer()
-                                .hover(|b| b.bg(solid(theme::HOVER)))
-                                .tooltip(|_, cx| cx.new(|_| Tip("Close (Esc)")).into())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.selected = None;
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        ),
-                )
-                .child(
-                    div()
-                        .mt(px(6.))
-                        .text_color(solid(theme::MUTED))
-                        .child(format_when(shown)),
-                )
-                .children(answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)))
-                .children(place.map(|p| div().mt(px(10.)).child(p)))
-                .children(link.map(|url| {
-                    let open = url.clone();
-                    div()
-                        .id("open-link")
-                        .mt(px(10.))
-                        .text_color(solid(0x7FA8FF))
-                        .cursor_pointer()
-                        .truncate()
-                        .hover(|l| l.underline())
-                        .on_click(move |_, _, cx| cx.open_url(&open))
-                        .child(url)
-                }))
-                .child(section("Calendars"))
-                .child(div().flex().flex_col().gap(px(4.)).children(calendars))
-                .children(
-                    shown
-                        .notes
-                        .clone()
-                        .filter(|n| !n.trim().is_empty())
-                        .map(|notes| {
-                            div().child(section("Notes")).child(
-                                div()
-                                    .text_color(solid(theme::MUTED))
-                                    .child(notes.chars().take(1200).collect::<String>()),
-                            )
-                        }),
-                ),
+                .child(top_bar)
+                .child(body),
         )
+    }
+}
+
+fn is_web_address(text: &str) -> bool {
+    let text = text.trim();
+    (text.starts_with("https://") || text.starts_with("http://"))
+        && !text.contains(char::is_whitespace)
+}
+
+/// The first video call link in an event's notes, for events whose call
+/// lives only there (Google Meet invites, some Zoom ones).
+fn find_meeting_link(notes: &str) -> Option<String> {
+    notes
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"'))
+        .find(|word| {
+            is_web_address(word)
+                && [
+                    "zoom.us/",
+                    "meet.google.com/",
+                    "teams.microsoft.com/",
+                    "whereby.com/",
+                ]
+                .iter()
+                .any(|host| word.contains(host))
+        })
+        .map(|word| word.trim_end_matches(['.', ',', ';']).to_string())
+}
+
+fn link_host(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or(url)
+        .trim_start_matches("www.")
+        .to_string()
+}
+
+fn name_link(host: String) -> String {
+    if host.ends_with("zoom.us") {
+        "Join Zoom meeting".into()
+    } else if host == "meet.google.com" {
+        "Join Google Meet".into()
+    } else if host.ends_with("teams.microsoft.com") {
+        "Join Teams meeting".into()
+    } else {
+        format!("Open {host}")
+    }
+}
+
+struct TipText(String);
+
+impl Render for TipText {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(420.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(solid(0x2E3036))
+            .border_1()
+            .border_color(solid(theme::LINE))
+            .text_xs()
+            .text_color(solid(theme::TEXT))
+            .child(self.0.clone())
     }
 }
 

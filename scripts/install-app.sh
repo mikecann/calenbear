@@ -4,7 +4,8 @@
 # and installs it to /Applications, restarting it if it was running.
 #
 #   scripts/install-app.sh            build, install, open
-#   scripts/install-app.sh --no-open  build and install only
+#   scripts/install-app.sh --no-open  build and install only (reopens it,
+#                                     in the background, if it was running)
 #   scripts/install-app.sh --demo     also open a copy on made-up data
 set -euo pipefail
 
@@ -59,7 +60,9 @@ else
   codesign --force --sign - --requirements "=designated => identifier \"$bundle_id\"" "$out"
 fi
 
+was_running=false
 if pgrep -x Calenbear >/dev/null; then
+  was_running=true
   osascript -e 'tell application id "app.mikecann.calenbear" to quit' >/dev/null 2>&1 || pkill -x Calenbear || true
   for _ in $(seq 1 20); do pgrep -x Calenbear >/dev/null || break; sleep 0.25; done
 fi
@@ -68,4 +71,8 @@ cp -R "$out" /Applications/Calenbear.app
 echo "Installed /Applications/Calenbear.app ($commit)"
 if [ "$open_after" = true ]; then
   open /Applications/Calenbear.app
+elif [ "$was_running" = true ]; then
+  # An update shouldn't leave it closed, or take the focus: back it comes,
+  # behind whatever is in front.
+  open -g /Applications/Calenbear.app
 fi

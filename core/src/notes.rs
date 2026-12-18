@@ -52,6 +52,157 @@ pub fn parse_notes(raw: &str) -> Vec<NoteLine> {
     lines
 }
 
+/// Where a copy control's link points: clicking it copies `value` rather
+/// than opening anything.
+pub const COPY_SCHEME: &str = "calenbear-copy:";
+
+/// The notes as Markdown, for a text view that draws, selects and copies
+/// it. Text is escaped so nothing in it reads as Markdown by accident, and
+/// each meeting ID or passcode is followed by a ⧉ that copies it.
+pub fn notes_to_markdown(lines: &[NoteLine]) -> String {
+    let mut out = String::new();
+    let mut last_kind: Option<NoteLineKind> = None;
+    for line in lines {
+        let is_bullet = matches!(line.kind, NoteLineKind::Bullet { .. });
+        match (last_kind, line.kind) {
+            (_, NoteLineKind::Gap) => {}
+            (None, _) => {}
+            (Some(NoteLineKind::Gap), _) => out.push_str("\n\n"),
+            // Into or out of a list takes a blank line, or the paragraph
+            // runs on into the list item.
+            (Some(NoteLineKind::Bullet { .. }), _) if !is_bullet => out.push_str("\n\n"),
+            (Some(NoteLineKind::Paragraph), _) if is_bullet => out.push_str("\n\n"),
+            (Some(NoteLineKind::Paragraph), _) => out.push_str("  \n"),
+            (Some(_), _) => out.push('\n'),
+        }
+        match line.kind {
+            NoteLineKind::Gap => {}
+            NoteLineKind::Bullet { depth } => {
+                out.push_str(&"  ".repeat(depth));
+                out.push_str("- ");
+                push_spans_as_markdown(&mut out, &line.spans);
+            }
+            NoteLineKind::Paragraph => {
+                let start = out.len();
+                push_spans_as_markdown(&mut out, &line.spans);
+                escape_line_start(&mut out, start);
+            }
+        }
+        if line.kind != NoteLineKind::Gap || last_kind.is_some() {
+            last_kind = Some(line.kind);
+        }
+    }
+    out
+}
+
+/// The value a copy control's link carries, or `None` for a real link.
+pub fn read_copy_link(href: &str) -> Option<String> {
+    let encoded = href.strip_prefix(COPY_SCHEME)?;
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'%')
+            .then(|| encoded.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match hex {
+            Some(byte) => {
+                decoded.push(byte);
+                at += 3;
+            }
+            None => {
+                decoded.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn make_copy_link(value: &str) -> String {
+    let mut href = String::from(COPY_SCHEME);
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            href.push(byte as char);
+        } else {
+            href.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    href
+}
+
+fn push_spans_as_markdown(out: &mut String, spans: &[NoteSpan]) {
+    for span in spans {
+        // Markdown's markers can't hug spaces, so they go inside them.
+        let text = span.text.as_str();
+        let lead = &text[..text.len() - text.trim_start().len()];
+        let trail = &text[text.trim_end().len()..];
+        let inner = text.trim();
+        out.push_str(lead);
+        if inner.is_empty() {
+            continue;
+        }
+        let mut shown = if span.code {
+            format_code(inner)
+        } else {
+            escape_markdown(inner)
+        };
+        if span.bold {
+            shown = format!("**{shown}**");
+        }
+        match (&span.link, span.code) {
+            (Some(href), _) => out.push_str(&format!("[{shown}](<{}>)", escape_href(href))),
+            (None, true) => out.push_str(&format!("{shown} [⧉](<{}>)", make_copy_link(inner))),
+            (None, false) => out.push_str(&shown),
+        }
+        out.push_str(trail);
+    }
+}
+
+fn format_code(text: &str) -> String {
+    let fence = if text.contains('`') { "``" } else { "`" };
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '|' | '&' | '!'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A paragraph starting `- `, `+ ` or `1. ` would be a list.
+fn escape_line_start(out: &mut String, start: usize) {
+    let line = &out[start..];
+    if line.starts_with("- ") || line.starts_with("+ ") {
+        out.insert(start, '\\');
+        return;
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 && matches!(line[digits..].chars().next(), Some('.' | ')')) {
+        out.insert(start + digits, '\\');
+    }
+}
+
+fn escape_href(href: &str) -> String {
+    href.replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace(' ', "%20")
+}
+
 /// Every link in the notes, in reading order.
 pub fn list_note_links(lines: &[NoteLine]) -> impl Iterator<Item = &str> {
     lines
@@ -857,6 +1008,22 @@ mod tests {
                 leftover_entities: 1,
             }
         );
+    }
+
+    #[test]
+    fn notes_become_safe_markdown() {
+        let lines = parse_notes(
+            "<p><strong>Agenda:</strong> 1 * 2</p><ul><li>Sam (<a href=\"https://l.example/s\">LinkedIn</a>)<ul><li>[x]</li></ul></li></ul><p>Meeting ID: 86 9</p><p>Passcode: a&amp;b</p><br><p>- not a list</p>",
+        );
+        assert_eq!(
+            notes_to_markdown(&lines),
+            "**Agenda:** 1 \\* 2\n\n- Sam ([LinkedIn](<https://l.example/s>))\n  - \\[x\\]\n\nMeeting ID: `86 9` [⧉](<calenbear-copy:86%209>)  \nPasscode: `a&b` [⧉](<calenbear-copy:a%26b>)\n\n\\- not a list"
+        );
+        assert_eq!(
+            read_copy_link("calenbear-copy:a%26b").as_deref(),
+            Some("a&b")
+        );
+        assert_eq!(read_copy_link("https://x.example"), None);
     }
 
     #[test]

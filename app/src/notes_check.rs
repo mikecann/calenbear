@@ -7,7 +7,7 @@
 
 use std::io::Write as _;
 
-use calenbear_core::{find_note_problems, parse_notes, NoteProblems};
+use calenbear_core::{find_note_problems, notes_to_markdown, parse_notes, NoteProblems};
 use calenbear_eventkit::{list_events, read_access_status, AccessStatus};
 
 const DAYS_EACH_WAY: i64 = 90;
@@ -38,6 +38,8 @@ fn build_report() -> Result<serde_json::Value, String> {
     let mut with_notes = 0;
     let mut with_addresses_but_no_links = 0;
     let mut with_problems = 0;
+    // Links and ⧉s the Markdown for the text view should carry but doesn't.
+    let mut markdown_mismatches = 0;
     for event in &events {
         let texts: Vec<&str> = [event.notes.as_deref(), event.location.as_deref()]
             .into_iter()
@@ -49,7 +51,16 @@ fn build_report() -> Result<serde_json::Value, String> {
         with_notes += 1;
         let mut problems = NoteProblems::default();
         for text in &texts {
-            let found = find_note_problems(&parse_notes(text));
+            let lines = parse_notes(text);
+            let found = find_note_problems(&lines);
+            let codes = lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| span.code && span.link.is_none())
+                .count();
+            if notes_to_markdown(&lines).matches("](<").count() != found.links + codes {
+                markdown_mismatches += 1;
+            }
             problems.links += found.links;
             problems.unlinked_addresses += found.unlinked_addresses;
             problems.leftover_tags += found.leftover_tags;
@@ -78,5 +89,6 @@ fn build_report() -> Result<serde_json::Value, String> {
         "leftover_entities": total.leftover_entities,
         "events_with_problems": with_problems,
         "events_with_addresses_but_no_links": with_addresses_but_no_links,
+        "events_whose_markdown_drops_links": markdown_mismatches,
     }))
 }

@@ -4,7 +4,7 @@ use calenbear_core::{list_note_links, parse_notes, Participation};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::notes_view::render_note_lines;
+use crate::notes_view::render_notes;
 use crate::panels::{panel_root, render_empty_state};
 use crate::store::CalendarStore;
 use crate::theme::{self, solid};
@@ -12,10 +12,15 @@ use crate::ui::{find_event_link, format_when, is_web_address, name_link, TipText
 
 /// Notes longer than this are cut: a pasted document shouldn't stall a frame.
 const MAX_NOTES_CHARS: usize = 4000;
+/// How long "Copied" shows after a ⧉ is clicked.
+const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
 
 pub struct DetailsPanel {
     store: Entity<CalendarStore>,
     focus: FocusHandle,
+    /// The value a ⧉ just copied, shown until `_clear_copied` fires.
+    copied: Option<String>,
+    _clear_copied: Option<Task<()>>,
     _store_changed: Subscription,
 }
 
@@ -25,7 +30,32 @@ impl DetailsPanel {
         Self {
             store,
             focus: cx.focus_handle(),
+            copied: None,
+            _clear_copied: None,
             _store_changed: store_changed,
+        }
+    }
+
+    fn show_copied(&mut self, value: String, cx: &mut Context<Self>) {
+        self.copied = Some(value);
+        self._clear_copied = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// What `render_notes` calls when a ⧉ copies something.
+    fn listen_for_copies(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static {
+        let this = cx.entity().downgrade();
+        move |value, _, cx| {
+            let _ = this.update(cx, |panel, cx| panel.show_copied(value, cx));
         }
     }
 }
@@ -123,9 +153,12 @@ impl Render for DetailsPanel {
             )
             .children(answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)))
             .children(place.map(|place| {
-                div()
-                    .mt(px(10.))
-                    .children(render_note_lines("place", &place, MAX_NOTES_CHARS))
+                div().mt(px(10.)).child(render_notes(
+                    "place",
+                    &place,
+                    MAX_NOTES_CHARS,
+                    self.listen_for_copies(cx),
+                ))
             }))
             .children(link.map(|url| {
                 let open = url.clone();
@@ -147,12 +180,26 @@ impl Render for DetailsPanel {
             .child(section("Calendars"))
             .child(div().flex().flex_col().gap(px(6.)).children(calendars))
             .when(!notes.is_empty(), |body| {
-                body.child(section("Notes")).children(render_note_lines(
+                body.child(section("Notes")).child(render_notes(
                     "notes",
                     &notes,
                     MAX_NOTES_CHARS,
+                    self.listen_for_copies(cx),
                 ))
             });
-        root.child(body)
+        root.child(body).children(self.copied.as_ref().map(|value| {
+            div()
+                .absolute()
+                .bottom(px(12.))
+                .left(px(16.))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(solid(0x2E3036))
+                .border_1()
+                .border_color(solid(theme::LINE))
+                .text_xs()
+                .child(format!("Copied {value}"))
+        }))
     }
 }

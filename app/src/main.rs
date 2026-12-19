@@ -24,9 +24,13 @@ use std::rc::Rc;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+use crate::panels::PanelKind;
 use crate::shell::{ClearPick, GoToToday, NextPeriod, PreviousPeriod, Shell};
 
-actions!(calenbear, [Quit]);
+actions!(
+    calenbear,
+    [Quit, NewWeek, NewMonth, NewUpcoming, ResetLayout]
+);
 
 fn main() {
     if let Some(out) = std::env::var_os("CALENBEAR_NOTES_CHECK") {
@@ -63,9 +67,16 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus(
-                [Menu::new("Calenbear").items([MenuItem::action("Quit Calenbear", Quit)])],
-            );
+            cx.set_menus([
+                Menu::new("Calenbear").items([MenuItem::action("Quit Calenbear", Quit)]),
+                Menu::new("View").items([
+                    MenuItem::action("New Week", NewWeek),
+                    MenuItem::action("New Month", NewMonth),
+                    MenuItem::action("New Upcoming", NewUpcoming),
+                    MenuItem::separator(),
+                    MenuItem::action("Reset Layout", ResetLayout),
+                ]),
+            ]);
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
@@ -86,9 +97,24 @@ fn main() {
                 cx,
                 |window, cx| cx.new(|cx| Shell::new(window, cx)),
             );
-            if opened.is_err() {
+            let Ok((_, shell)) = opened else {
                 cx.quit();
-            }
+                return;
+            };
+            // The View menu works on the one window, wherever the focus is.
+            let shell = shell.downgrade();
+            let add = |kind: PanelKind, shell: &WeakEntity<Shell>, cx: &mut App| {
+                let _ = shell.update(cx, |shell, cx| shell.add_panel(kind, cx));
+            };
+            let s = shell.clone();
+            cx.on_action(move |_: &NewWeek, cx| add(PanelKind::Week, &s, cx));
+            let s = shell.clone();
+            cx.on_action(move |_: &NewMonth, cx| add(PanelKind::Month, &s, cx));
+            let s = shell.clone();
+            cx.on_action(move |_: &NewUpcoming, cx| add(PanelKind::Upcoming, &s, cx));
+            cx.on_action(move |_: &ResetLayout, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.reset_layout(cx));
+            });
             cx.activate(true);
         });
 }

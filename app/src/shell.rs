@@ -10,8 +10,8 @@ use calenbear_core::CalendarInfo;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadbear_dock::{
-    DockContent, DockDrop, DockEdge, DockGroup, DockLayout, DockModel, DockNode, DockOptions,
-    DockSplit, DockView, SplitAxis,
+    DockContent, DockDrop, DockEdge, DockGroup, DockLayout, DockMenuItem, DockModel, DockNode,
+    DockOptions, DockSplit, DockView, SplitAxis,
 };
 
 use crate::access::Access;
@@ -53,6 +53,7 @@ impl Shell {
         let panels: PanelViews = Rc::default();
         let content = Rc::new(CalenbearPanels {
             store: store.clone(),
+            model: model.clone(),
             panels: panels.clone(),
         });
         let options = DockOptions {
@@ -90,24 +91,12 @@ impl Shell {
         self.model.read(cx).layout().panels()
     }
 
-    /// Opens another panel of a kind: beside one already open, so two
-    /// Weeks sit side by side, or along the window's edge.
-    fn add_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
-        let open = self.list_open_panels(cx);
-        let id = kind.create_panel_id(&open);
-        let layout = self.model.read(cx).layout();
-        let beside = open
-            .iter()
-            .filter(|p| PanelKind::find_for_panel(p) == Some(kind))
-            .find_map(|p| layout.group_containing(p));
-        let drop = match beside {
-            Some(group) => DockDrop::edge(group.id, DockEdge::Right),
-            None => DockDrop::window(DockEdge::Right),
-        };
-        self.model.update(cx, |model, cx| model.open(&id, drop, cx));
+    /// Opens another panel of a kind, from the View menu.
+    pub fn add_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
+        open_new_panel(&self.model, kind, None, cx);
     }
 
-    fn reset_layout(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_layout(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
             model.set_layout(create_starting_layout(), cx)
         });
@@ -228,8 +217,8 @@ impl Render for Shell {
     }
 }
 
-// The sidebar: every calendar by account, each a tick to show or hide it,
-// and buttons to open more panels.
+// The sidebar: every calendar by account, each a tick to show or hide it.
+// Opening more panels is in the View menu and a tab's right-click menu.
 impl Shell {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
@@ -305,9 +294,6 @@ impl Shell {
                         list.child(self.render_google_sign_in(cx))
                     }),
             )
-            .when(is_granted, |sidebar| {
-                sidebar.child(self.render_panel_buttons(cx))
-            })
     }
 
     /// An account's name over its calendars; a Google account read from
@@ -435,44 +421,6 @@ impl Shell {
             )
     }
 
-    fn render_panel_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let add_buttons = PanelKind::ADDABLE.map(|kind| {
-            div()
-                .id(SharedString::from(format!("add-{}", kind.name())))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(solid(theme::LINE))
-                .text_xs()
-                .text_color(solid(theme::MUTED))
-                .cursor_pointer()
-                .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.add_panel(kind, cx)))
-                .child(format!("+ {}", kind.name()))
-        });
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(10.))
-            .border_t_1()
-            .border_color(solid(theme::LINE))
-            .child(div().flex().flex_wrap().gap(px(6.)).children(add_buttons))
-            .child(
-                div()
-                    .id("reset-layout")
-                    .px(px(2.))
-                    .text_xs()
-                    .text_color(solid(theme::FAINT))
-                    .cursor_pointer()
-                    .hover(|b| b.text_color(solid(theme::MUTED)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reset_layout(cx)))
-                    .child("Reset layout"),
-            )
-    }
-
     fn render_access_gate(&self, access: Access) -> impl IntoElement {
         let (message, button): (&str, Option<(&str, bool)>) = match access {
             Access::Checking => ("Opening your calendars…", None),
@@ -547,6 +495,7 @@ fn move_or_zoom_window(event: &MouseDownEvent, window: &mut Window, cx: &mut App
 /// What the dock shows for each panel.
 struct CalenbearPanels {
     store: Entity<CalendarStore>,
+    model: Entity<DockModel>,
     panels: PanelViews,
 }
 
@@ -586,6 +535,48 @@ impl DockContent for CalenbearPanels {
             None => div().into_any_element(),
         }
     }
+
+    /// Right-clicking a tab, or the bar beside the tabs, offers a new tab
+    /// of each kind in that group.
+    fn menu_items(&self, panel: &str, _: &App) -> Vec<DockMenuItem> {
+        PanelKind::ADDABLE
+            .into_iter()
+            .map(|kind| {
+                let model = self.model.clone();
+                let beside = panel.to_string();
+                DockMenuItem {
+                    label: format!("New {} Tab", kind.name()).into(),
+                    icon: Some(kind.icon()),
+                    on_click: Rc::new(move |_, cx| open_new_panel(&model, kind, Some(&beside), cx)),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Opens another panel of a kind. With `tab_beside`, as a tab in that
+/// panel's group; otherwise beside a panel of the same kind already open,
+/// so two Weeks sit side by side, or along the window's edge.
+fn open_new_panel(
+    model: &Entity<DockModel>,
+    kind: PanelKind,
+    tab_beside: Option<&str>,
+    cx: &mut App,
+) {
+    let layout = model.read(cx).layout();
+    let open = layout.panels();
+    let id = kind.create_panel_id(&open);
+    let tab_group = tab_beside.and_then(|panel| layout.group_containing(panel));
+    let drop = match tab_group {
+        Some(group) => DockDrop::tab(group.id.clone()),
+        None => open
+            .iter()
+            .filter(|p| PanelKind::find_for_panel(p) == Some(kind))
+            .find_map(|p| layout.group_containing(p))
+            .map(|group| DockDrop::edge(group.id.clone(), DockEdge::Right))
+            .unwrap_or(DockDrop::window(DockEdge::Right)),
+    };
+    model.update(cx, |model, cx| model.open(&id, drop, cx));
 }
 
 fn find_or_create_panel(

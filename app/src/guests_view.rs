@@ -68,6 +68,27 @@ pub fn render_guests(
         })
 }
 
+/// The guest's name, or for most calendars (Google's often send only the
+/// address) the address with its domain faint, so the person stands out.
+fn render_name(guest: &Guest) -> AnyElement {
+    let name = name_guest(guest);
+    match name.split_once('@').filter(|_| guest.name.is_none()) {
+        Some((person, domain)) => div()
+            .flex()
+            .min_w_0()
+            .child(div().flex_none().child(person.to_string()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(solid(theme::FAINT))
+                    .child(format!("@{domain}")),
+            )
+            .into_any_element(),
+        None => div().truncate().child(name).into_any_element(),
+    }
+}
+
 fn render_guest(
     index: usize,
     guest: &Guest,
@@ -139,7 +160,7 @@ fn render_guest(
                 .when(guest.answer == GuestAnswer::Declined, |name| {
                     name.line_through()
                 })
-                .child(name_guest(guest)),
+                .child(render_name(guest)),
         )
         .when(!tags.is_empty(), |row| {
             row.child(

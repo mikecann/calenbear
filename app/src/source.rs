@@ -108,11 +108,23 @@ impl MacSource {
         self.accounts.lock().map(|a| a.clone()).unwrap_or_default()
     }
 
-    /// The addresses of the accounts read from Google, lowercased.
-    fn google_emails(&self) -> HashSet<String> {
-        self.accounts()
-            .iter()
-            .map(|a| a.email.to_lowercase())
+    /// The Mac store's calendars for the accounts read from Google, which
+    /// are left out (`find_google_groups` finds them).
+    fn list_replaced(&self, mac: &[CalendarInfo]) -> Vec<CalendarInfo> {
+        let google = self
+            .google_calendars
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        let groups = find_google_groups(mac, &google);
+        mac.iter()
+            .filter(|c| groups.contains_key(&c.account))
+            .map(|c| {
+                // Named after the address it is, for matching by title.
+                let mut c = c.clone();
+                c.account = groups[&c.account].clone();
+                c
+            })
             .collect()
     }
 
@@ -134,7 +146,6 @@ impl MacSource {
 
     fn list_calendars(&self) -> Result<CalendarRead, String> {
         let mac = calenbear_eventkit::list_calendars().map_err(|e| e.to_string())?;
-        let google_emails = self.google_emails();
         let accounts = self.accounts();
         let read: Vec<(String, Result<Vec<CalendarInfo>, _>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = accounts
@@ -165,9 +176,11 @@ impl MacSource {
             };
             google.extend(calendars);
         }
-        let (replaced, kept): (Vec<CalendarInfo>, Vec<CalendarInfo>) = mac
+        let replaced = self.list_replaced(&mac);
+        let kept: Vec<CalendarInfo> = mac
             .into_iter()
-            .partition(|c| google_emails.contains(&c.account.to_lowercase()));
+            .filter(|c| !replaced.iter().any(|r| r.id == c.id))
+            .collect();
         let took_over = google
             .iter()
             .filter_map(|new| {
@@ -191,16 +204,12 @@ impl MacSource {
         ends_at: i64,
         hidden: &BTreeSet<String>,
     ) -> Result<Vec<CalendarEvent>, String> {
-        let google_emails = self.google_emails();
         let mut events =
             calenbear_eventkit::list_events(starts_at, ends_at).map_err(|e| e.to_string())?;
-        if !google_emails.is_empty() {
-            let replaced: HashSet<String> = calenbear_eventkit::list_calendars()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|c| google_emails.contains(&c.account.to_lowercase()))
-                .map(|c| c.id)
-                .collect();
+        if !self.accounts().is_empty() {
+            let mac = calenbear_eventkit::list_calendars().map_err(|e| e.to_string())?;
+            let replaced: HashSet<String> =
+                self.list_replaced(&mac).into_iter().map(|c| c.id).collect();
             events.retain(|e| !replaced.contains(&e.calendar_id));
         }
         let accounts = self.accounts();
@@ -268,5 +277,97 @@ impl MacSource {
             }
         }
         Ok(answered)
+    }
+}
+
+/// Which of the Mac store's accounts (by its name for them) is which Google
+/// account. The Mac may name a Google account "Google" rather than its
+/// address, so an account is matched by its calendars: the one whose
+/// calendar titles are mostly that Google account's, or failing titles,
+/// one named after the address.
+pub fn find_google_groups(
+    mac: &[CalendarInfo],
+    google: &BTreeMap<String, Vec<CalendarInfo>>,
+) -> BTreeMap<String, String> {
+    let mut labels: BTreeMap<&str, Vec<&CalendarInfo>> = BTreeMap::new();
+    for calendar in mac {
+        labels
+            .entry(calendar.account.as_str())
+            .or_default()
+            .push(calendar);
+    }
+    let mut found = BTreeMap::new();
+    for (email, calendars) in google {
+        let titles: HashSet<&str> = calendars.iter().map(|c| c.title.as_str()).collect();
+        let best = labels
+            .iter()
+            .filter(|(label, _)| !found.contains_key(**label))
+            .map(|(label, group)| {
+                let matched = group
+                    .iter()
+                    .filter(|c| titles.contains(c.title.as_str()))
+                    .count();
+                let named = label.eq_ignore_ascii_case(email);
+                (label, matched, group.len(), named)
+            })
+            .filter(|(_, matched, size, named)| *named || *matched * 2 > *size)
+            .max_by_key(|(_, matched, _, named)| (*named, *matched));
+        if let Some((label, ..)) = best {
+            found.insert(label.to_string(), email.clone());
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calenbear_core::CalendarKind;
+
+    fn calendar(id: &str, title: &str, account: &str) -> CalendarInfo {
+        CalendarInfo {
+            id: id.into(),
+            title: title.into(),
+            account: account.into(),
+            color: 0,
+            kind: CalendarKind::Regular,
+            starts_hidden: false,
+        }
+    }
+
+    #[test]
+    fn a_google_account_the_mac_calls_google_is_found_by_its_calendars() {
+        let mac = [
+            calendar("a", "mike cann", "Google"),
+            calendar("b", "Family", "Google"),
+            calendar("c", "Holidays", "Google"),
+            calendar("d", "Family", "iCloud"),
+            calendar("e", "Home", "iCloud"),
+            calendar("f", "Calendar", "me@work.example"),
+        ];
+        let google = BTreeMap::from([(
+            "me@home.example".to_string(),
+            vec![
+                calendar("g1", "mike cann", "me@home.example"),
+                calendar("g2", "Family", "me@home.example"),
+                calendar("g3", "Holidays", "me@home.example"),
+                calendar("g4", "Someone else", "me@home.example"),
+            ],
+        )]);
+        let groups = find_google_groups(&mac, &google);
+        assert_eq!(
+            groups,
+            BTreeMap::from([("Google".to_string(), "me@home.example".to_string())])
+        );
+    }
+
+    #[test]
+    fn an_account_named_after_the_address_is_found_even_with_other_titles() {
+        let mac = [calendar("f", "Calendar", "me@work.example")];
+        let google = BTreeMap::from([(
+            "me@work.example".to_string(),
+            vec![calendar("g", "me@work.example", "me@work.example")],
+        )]);
+        assert_eq!(find_google_groups(&mac, &google).len(), 1);
     }
 }

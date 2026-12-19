@@ -22,7 +22,7 @@ use chrono::{Datelike, Local, Months};
 use serde_json::{json, Value};
 
 use crate::settings::Settings;
-use crate::source::{load_client, Source};
+use crate::source::{find_google_groups, load_client, Source};
 
 pub fn sign_in(out: &Path) {
     let report = match run_sign_in(out) {
@@ -84,9 +84,13 @@ fn build_report() -> Value {
             .filter(|c| !settings.hidden_calendar_ids.contains(&c.id))
             .collect();
         // The same calendars as the Mac's store has them, by title.
+        let groups = find_google_groups(
+            &mac_calendars,
+            &BTreeMap::from([(email.clone(), calendars.clone())]),
+        );
         let mac_ids: HashSet<String> = mac_calendars
             .iter()
-            .filter(|c| c.account.eq_ignore_ascii_case(email))
+            .filter(|c| groups.contains_key(&c.account))
             .filter(|c| shown.iter().any(|g| g.title == c.title))
             .map(|c| c.id.clone())
             .collect();

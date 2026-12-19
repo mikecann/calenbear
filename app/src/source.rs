@@ -41,8 +41,12 @@ pub fn client_file_path() -> Option<std::path::PathBuf> {
     Some(find_settings_folder()?.join("google-client.json"))
 }
 
-pub fn load_client() -> Option<ClientFile> {
-    ClientFile::load(&client_file_path()?)
+/// The OAuth clients to sign in with: one per Google Cloud project
+/// (personal, and Convex's, whose Workspace only takes its own apps).
+pub fn load_clients() -> Vec<ClientFile> {
+    client_file_path()
+        .map(|path| ClientFile::load_all(&path))
+        .unwrap_or_default()
 }
 
 impl Source {
@@ -90,10 +94,10 @@ impl MacSource {
     /// Loads these accounts' sign-ins from the keychain, replacing any
     /// signed in before.
     pub fn sign_in_accounts(&self, emails: &[String]) {
-        let Some(client) = load_client() else { return };
+        let clients = load_clients();
         let loaded: Vec<Arc<GoogleAccount>> = emails
             .iter()
-            .filter_map(|email| GoogleAccount::load(&client, email))
+            .filter_map(|email| GoogleAccount::load(&clients, email))
             .map(Arc::new)
             .collect();
         if let Ok(mut accounts) = self.accounts.lock() {

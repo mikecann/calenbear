@@ -22,7 +22,7 @@ use chrono::{Datelike, Local, Months};
 use serde_json::{json, Value};
 
 use crate::settings::Settings;
-use crate::source::{find_google_groups, load_client, Source};
+use crate::source::{find_google_groups, load_clients, Source};
 
 pub fn sign_in(out: &Path) {
     let report = match run_sign_in(out) {
@@ -33,8 +33,14 @@ pub fn sign_in(out: &Path) {
 }
 
 fn run_sign_in(out: &Path) -> Result<String, String> {
-    let client = load_client().ok_or("no google-client.json next to the settings")?;
-    let pending = calenbear_google::start_sign_in(&client, None)?;
+    // CALENBEAR_GOOGLE_CLIENT picks a client by its label; else the first.
+    let label = std::env::var("CALENBEAR_GOOGLE_CLIENT").ok();
+    let clients = load_clients();
+    let client = clients
+        .iter()
+        .find(|c| label.is_none() || c.label == label)
+        .ok_or("no such client in google-client.json")?;
+    let pending = calenbear_google::start_sign_in(client, None)?;
     std::fs::write(out.with_extension("url"), &pending.url).map_err(|e| e.to_string())?;
     let email = pending.finish(Duration::from_secs(600))?;
     let mut settings = Settings::load();
@@ -51,9 +57,10 @@ pub fn check(out: &Path) {
 
 fn build_report() -> Value {
     let settings = Settings::load();
-    let Some(client) = load_client() else {
+    let clients = load_clients();
+    if clients.is_empty() {
         return json!({ "error": "no google-client.json" });
-    };
+    }
     let today = Local::now().date_naive().with_day(1).unwrap_or_default();
     let months: Vec<(i64, i64)> = (0..2)
         .filter_map(|n| {
@@ -68,7 +75,7 @@ fn build_report() -> Value {
     let mac_calendars = calenbear_eventkit::list_calendars().unwrap_or_default();
     let mut accounts = Vec::new();
     for email in &settings.google_accounts {
-        let Some(account) = GoogleAccount::load(&client, email) else {
+        let Some(account) = GoogleAccount::load(&clients, email) else {
             accounts.push(json!({ "account": email, "error": "not in the keychain" }));
             continue;
         };

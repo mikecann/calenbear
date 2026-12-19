@@ -104,6 +104,8 @@ pub struct CalendarStore {
     next_generation: u64,
     picked: Option<MergedEvent>,
     google_sign_in: GoogleSignIn,
+    /// Labels of the OAuth clients in google-client.json, read at launch.
+    google_clients: Vec<String>,
     answering: Answering,
     reads: Vec<Task<()>>,
     background_tasks: Vec<Task<()>>,
@@ -125,6 +127,11 @@ impl CalendarStore {
             next_generation: 0,
             picked: None,
             google_sign_in: GoogleSignIn::Idle,
+            google_clients: crate::source::load_clients()
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| c.label.unwrap_or_else(|| format!("Google {}", i + 1)))
+                .collect(),
             answering: Answering::Idle,
             reads: Vec::new(),
             background_tasks: Vec::new(),
@@ -421,14 +428,20 @@ impl CalendarStore {
 
     /// Opens Google's sign-in page in the browser, and adds the account once
     /// it comes back.
-    pub fn sign_in_to_google(&mut self, cx: &mut Context<Self>) {
+    /// Labels of the places a Google account can be signed in from
+    /// ("Personal", "Convex"), one sign-in button each.
+    pub fn google_clients(&self) -> &[String] {
+        &self.google_clients
+    }
+
+    pub fn sign_in_to_google(&mut self, client: usize, cx: &mut Context<Self>) {
         let Source::Mac(mac) = self.source.clone() else {
             return;
         };
         if self.google_sign_in == GoogleSignIn::Waiting {
             return;
         }
-        let Some(client) = crate::source::load_client() else {
+        let Some(client) = crate::source::load_clients().into_iter().nth(client) else {
             self.google_sign_in = GoogleSignIn::Failed(
                 "Google sign-in isn't set up: there's no google-client.json".into(),
             );

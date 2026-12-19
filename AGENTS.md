@@ -23,16 +23,22 @@ so it can move into Threadbear later.
 - Google accounts are read from Google (`google/`), everything else (iCloud,
   subscriptions, Birthdays) from the Mac's calendar store, with the store's
   copies of signed-in Google accounts left out (`app/src/source.rs`).
-- Sign-in: a "Desktop app" OAuth client named Calenbear in Mike's personal
-  Google Cloud project (the one the connectors gateway uses), in
+- Sign-in: two "Desktop app" OAuth clients named Calenbear, one per Google
+  Cloud project, labelled in
   `~/Library/Application Support/Calenbear/google-client.json` (0600, not in
-  the repo). Refresh tokens are in the keychain ("Calenbear Google
-  sign-in"), per address.
+  the repo): "Personal" in Mike's personal project (the connectors gateway's,
+  External, published) and "Convex" in the Convex account's project
+  `convex-cloud-project` (Internal), because Convex's Workspace blocks
+  apps from outside its own projects ("Access blocked: your institution's
+  admin needs to review"). Refresh tokens are in the keychain ("Calenbear
+  Google sign-in"), per address, with the client that got them.
 - Check it without seeing events: `open -n -W --env
   CALENBEAR_GOOGLE_CHECK=/tmp/g.json /Applications/Calenbear.app` (counts per
   account, Google next to the Mac's store). `CALENBEAR_GOOGLE_SIGN_IN=/tmp/s.json`
   signs an account in without the window: it writes the page to open to
-  `/tmp/s.url` (open it in Mike's Chrome with BrowserBear).
+  `/tmp/s.url` (open it in Mike's Chrome with BrowserBear: the personal
+  profile for gmail, the Convex profile for convex.dev);
+  `CALENBEAR_GOOGLE_CLIENT=Convex` picks the client.
 
 ## Layout
 - `core/`: plain Rust, no Apple frameworks: merging double invites

@@ -79,7 +79,13 @@ impl PendingSignIn {
             .ok_or("Google didn't send a refresh token")?;
         let email = api::read_primary_calendar_id(&tokens.access_token)
             .map_err(|e: GoogleError| e.to_string())?;
-        tokens::save_refresh_token(&email, &refresh_token)?;
+        tokens::save_sign_in(
+            &email,
+            &tokens::SavedSignIn {
+                client_id: self.client.client_id.clone(),
+                refresh_token,
+            },
+        )?;
         Ok(email)
     }
 

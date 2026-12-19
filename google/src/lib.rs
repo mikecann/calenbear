@@ -24,13 +24,18 @@ pub struct GoogleAccount {
 }
 
 impl GoogleAccount {
-    /// The account as signed in before, from the keychain. `None` when it
-    /// isn't there (signed out, or another Mac).
-    pub fn load(client: &ClientFile, email: &str) -> Option<Self> {
-        let refresh_token = tokens::read_refresh_token(email)?;
+    /// The account as signed in before, from the keychain, with the client
+    /// (of `clients`) it signed in with. `None` when it isn't there (signed
+    /// out, another Mac, or its client's gone).
+    pub fn load(clients: &[ClientFile], email: &str) -> Option<Self> {
+        let saved = tokens::read_sign_in(email)?;
+        let client = match saved.client_id.as_str() {
+            "" => clients.first()?,
+            id => clients.iter().find(|c| c.client_id == id)?,
+        };
         Some(Self {
             email: email.to_string(),
-            session: api::Session::new(client.clone(), refresh_token),
+            session: api::Session::new(client.clone(), saved.refresh_token),
         })
     }
 

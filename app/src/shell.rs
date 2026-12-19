@@ -349,36 +349,42 @@ impl Shell {
 
     /// "Connect a Google account", and where a sign-in is up to.
     fn render_google_sign_in(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.store.read(cx).google_sign_in().clone();
-        let store = self.store.clone();
-        let (label, note) = match &state {
-            GoogleSignIn::Idle => ("Connect a Google account", None),
-            GoogleSignIn::Waiting => (
-                "Waiting for Google…",
-                Some("Finish signing in in your browser.".to_string()),
-            ),
-            GoogleSignIn::Failed(reason) => ("Connect a Google account", Some(reason.clone())),
+        let store_ref = self.store.read(cx);
+        let state = store_ref.google_sign_in().clone();
+        let clients = store_ref.google_clients().to_vec();
+        let note = match &state {
+            GoogleSignIn::Idle => None,
+            GoogleSignIn::Waiting => Some("Finish signing in in your browser.".to_string()),
+            GoogleSignIn::Failed(reason) => Some(reason.clone()),
         };
+        let several = clients.len() > 1;
+        let buttons = clients.into_iter().enumerate().map(|(index, client)| {
+            let store = self.store.clone();
+            let label = if several {
+                format!("+ Connect Google ({client})")
+            } else {
+                "+ Connect a Google account".to_string()
+            };
+            div()
+                .id(("google-sign-in", index))
+                .px(px(6.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .text_xs()
+                .text_color(solid(theme::MUTED))
+                .cursor_pointer()
+                .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |store, cx| store.sign_in_to_google(index, cx));
+                })
+                .child(label)
+        });
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(2.))
             .mb(px(14.))
-            .child(
-                div()
-                    .id("google-sign-in")
-                    .px(px(6.))
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .text_xs()
-                    .text_color(solid(theme::MUTED))
-                    .cursor_pointer()
-                    .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
-                    .on_click(move |_, _, cx| {
-                        store.update(cx, |store, cx| store.sign_in_to_google(cx));
-                    })
-                    .child(format!("+ {label}")),
-            )
+            .children(buttons)
             .children(note.map(|note| {
                 div()
                     .px(px(6.))

@@ -129,6 +129,8 @@ fn build_report() -> Value {
             let mac_events =
                 calenbear_eventkit::list_events(starts_at, ends_at).unwrap_or_default();
             let (mut only_google, mut only_mac, mut only_all_day, mut only_declined) = (0, 0, 0, 0);
+            let mut extra_kinds: BTreeMap<String, usize> = BTreeMap::new();
+            let mut same_time_other_title = 0;
             for calendar in &shown {
                 let Some(mac_calendar) = mac_calendars
                     .iter()
@@ -146,7 +148,15 @@ fn build_report() -> Value {
                 let key = |e: &calenbear_core::CalendarEvent| (e.starts_at, e.title.len());
                 let mac_keys: HashSet<_> = from_mac.iter().map(|e| key(e)).collect();
                 let google_keys: HashSet<_> = from_google.iter().map(key).collect();
+                let kinds = account
+                    .list_event_kinds(calendar, starts_at, ends_at)
+                    .unwrap_or_default();
                 for e in from_google.iter().filter(|e| !mac_keys.contains(&key(e))) {
+                    if let Some((_, kind)) = kinds.iter().find(|(at, _)| *at == e.starts_at) {
+                        *extra_kinds.entry(kind.clone()).or_insert(0) += 1;
+                    }
+                    let mac_at_same_time = from_mac.iter().any(|m| m.starts_at == e.starts_at);
+                    same_time_other_title += usize::from(mac_at_same_time);
                     only_google += 1;
                     only_all_day += usize::from(e.all_day);
                     only_declined +=
@@ -162,6 +172,8 @@ fn build_report() -> Value {
                 "same_calendars_only_on_the_mac": only_mac,
                 "of_those_all_day": only_all_day,
                 "of_those_declined": only_declined,
+                "google_only_by_kind": extra_kinds,
+                "google_only_with_a_mac_event_at_that_time": same_time_other_title,
                 "google_events": google,
                 "mac_events_same_calendars": mac,
                 "calendars_google_refused": refused,

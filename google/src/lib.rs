@@ -61,6 +61,27 @@ impl GoogleAccount {
             .collect())
     }
 
+    /// For checks: each occurrence's start and Google's kind for it
+    /// ("default", "outOfOffice", "focusTime", "birthday", ...), nothing else.
+    pub fn list_event_kinds(
+        &self,
+        calendar: &CalendarInfo,
+        starts_at: i64,
+        ends_at: i64,
+    ) -> Result<Vec<(i64, String)>, GoogleError> {
+        let google_id = convert::google_calendar_id(&self.email, &calendar.id)
+            .ok_or(GoogleError::NotThisAccount)?;
+        let listed = self.session.list_events(google_id, starts_at, ends_at)?;
+        Ok(listed
+            .iter()
+            .filter_map(|event| {
+                let converted = convert::to_calendar_event(&self.email, calendar, event)?;
+                let kind = event["eventType"].as_str().unwrap_or("default").to_string();
+                Some((converted.starts_at, kind))
+            })
+            .collect())
+    }
+
     /// Answers the invite `event_id` (a `CalendarEvent::id` from this
     /// account) as you, and tells the organizer.
     pub fn answer(&self, event_id: &str, answer: Answer) -> Result<(), GoogleError> {

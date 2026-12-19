@@ -39,6 +39,11 @@ so it can move into Threadbear later.
   `/tmp/s.url` (open it in Mike's Chrome with BrowserBear: the personal
   profile for gmail, the Convex profile for convex.dev);
   `CALENBEAR_GOOGLE_CLIENT=Convex` picks the client.
+- Answering and editing touch real calendars, so test them only on an
+  event made for the test (on Mike's own calendar, no outside guests) and
+  delete it afterwards: `CALENBEAR_GOOGLE_ANSWER_TEST` (with
+  `_ANSWER_UID` and `_ANSWER=yes|maybe|no`) and `CALENBEAR_GOOGLE_EDIT_TEST`
+  (with `_EDIT_UID`) write what happened, never the event's text.
 
 ## Layout
 - `core/`: plain Rust, no Apple frameworks: merging double invites

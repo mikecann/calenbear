@@ -124,9 +124,20 @@ fn build_report() -> Result<serde_json::Value, String> {
             guests.invited_but_me_missing += 1;
         }
     }
+    // What Details offers: Edit on your own events, and an invite you
+    // were sent should never be one of them.
+    let (mut editable, mut editable_invites) = (0, 0);
     for event in list_visible_events(events.clone()) {
         if event.shown.guests.iter().filter(|g| g.is_me).count() > 1 {
             guests.shown_with_both_addresses_marked += 1;
+        }
+        if event.editable_id.is_some() {
+            editable += 1;
+            let sent_to_you = event.shown.guests.iter().any(|g| g.organizer && !g.is_me)
+                && event.copy_ids.len() == 1;
+            if sent_to_you {
+                editable_invites += 1;
+            }
         }
     }
     Ok(serde_json::json!({
@@ -139,6 +150,8 @@ fn build_report() -> Result<serde_json::Value, String> {
         "events_invited_but_not_on_guest_list": guests.invited_but_me_missing,
         "double_invites_marking_both_your_addresses": guests.shown_with_both_addresses_marked,
         "events": events.len(),
+        "shown_events_you_can_edit": editable,
+        "editable_but_organised_by_someone_else": editable_invites,
         "events_with_notes_or_place": with_notes,
         "links": total.links,
         "unlinked_addresses": total.unlinked_addresses,

@@ -124,7 +124,44 @@ fn build_report() -> Value {
                         .count()
                 })
                 .unwrap_or(0);
+            // Calendar by calendar, where both have it: occurrences only one
+            // side has, by start time and title length (never the title).
+            let mac_events =
+                calenbear_eventkit::list_events(starts_at, ends_at).unwrap_or_default();
+            let (mut only_google, mut only_mac, mut only_all_day, mut only_declined) = (0, 0, 0, 0);
+            for calendar in &shown {
+                let Some(mac_calendar) = mac_calendars
+                    .iter()
+                    .find(|c| mac_ids.contains(&c.id) && c.title == calendar.title)
+                else {
+                    continue;
+                };
+                let from_google = account
+                    .list_events(calendar, starts_at, ends_at)
+                    .unwrap_or_default();
+                let from_mac: Vec<_> = mac_events
+                    .iter()
+                    .filter(|e| e.calendar_id == mac_calendar.id)
+                    .collect();
+                let key = |e: &calenbear_core::CalendarEvent| (e.starts_at, e.title.len());
+                let mac_keys: HashSet<_> = from_mac.iter().map(|e| key(e)).collect();
+                let google_keys: HashSet<_> = from_google.iter().map(key).collect();
+                for e in from_google.iter().filter(|e| !mac_keys.contains(&key(e))) {
+                    only_google += 1;
+                    only_all_day += usize::from(e.all_day);
+                    only_declined +=
+                        usize::from(e.participation == calenbear_core::Participation::Declined);
+                }
+                for e in from_mac.iter().filter(|e| !google_keys.contains(&key(e))) {
+                    only_mac += 1;
+                    only_all_day += usize::from(e.all_day);
+                }
+            }
             by_month.push(json!({
+                "same_calendars_only_from_google": only_google,
+                "same_calendars_only_on_the_mac": only_mac,
+                "of_those_all_day": only_all_day,
+                "of_those_declined": only_declined,
                 "google_events": google,
                 "mac_events_same_calendars": mac,
                 "calendars_google_refused": refused,

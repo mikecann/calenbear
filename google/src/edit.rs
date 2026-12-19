@@ -1,0 +1,170 @@
+//! Changing your own events: the event as read for the edit form, and the
+//! PATCH body for what the form changed, nothing more, so fields Calenbear
+//! doesn't show (reminders, colour, attachments) stay as they are.
+
+use calenbear_core::{notes_to_text, EventDraft};
+use chrono::TimeZone;
+use serde_json::{json, Map, Value};
+
+use crate::api::rfc3339;
+use crate::convert::read_time;
+
+/// An event as read for editing: what the form starts from, and what's
+/// needed to save it safely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditableEvent {
+    pub draft: EventDraft,
+    /// Others are invited, so saving emails them the change.
+    pub has_guests: bool,
+    /// Google's version of it when read: saving fails if it has changed
+    /// since, rather than undoing someone else's change.
+    etag: String,
+    /// The zone it was made in, kept so a repeating event's times don't
+    /// drift when one occurrence is moved.
+    time_zone: Option<String>,
+}
+
+impl EditableEvent {
+    pub(crate) fn etag(&self) -> &str {
+        &self.etag
+    }
+}
+
+pub(crate) fn to_editable(event: &Value) -> Option<EditableEvent> {
+    let (starts_at, all_day) = read_time(&event["start"])?;
+    let (ends_at, _) = read_time(&event["end"])?;
+    let text = |key: &str| event[key].as_str().unwrap_or_default().to_string();
+    let has_guests = event["attendees"].as_array().is_some_and(|guests| {
+        guests
+            .iter()
+            .any(|g| g["self"].as_bool() != Some(true) && g["resource"].as_bool() != Some(true))
+    });
+    Some(EditableEvent {
+        draft: EventDraft {
+            title: text("summary"),
+            place: text("location"),
+            notes: notes_to_text(&text("description")),
+            starts_at,
+            ends_at,
+            all_day,
+        },
+        has_guests,
+        etag: text("etag"),
+        time_zone: event["start"]["timeZone"].as_str().map(str::to_string),
+    })
+}
+
+/// The fields `now` changes from `was`, as a PATCH body, in `zone` for a
+/// whole-day event's dates. `None` when nothing changed.
+pub(crate) fn to_changes<Tz: TimeZone>(
+    was: &EditableEvent,
+    now: &EventDraft,
+    zone: &Tz,
+) -> Option<Value> {
+    let old = &was.draft;
+    let mut changes = Map::new();
+    if now.title.trim() != old.title.trim() {
+        changes.insert("summary".into(), json!(now.title.trim()));
+    }
+    if now.place.trim() != old.place.trim() {
+        changes.insert("location".into(), json!(now.place.trim()));
+    }
+    if now.notes.trim_end() != old.notes.trim_end() {
+        changes.insert("description".into(), json!(now.notes.trim_end()));
+    }
+    if now.starts_at != old.starts_at || now.ends_at != old.ends_at {
+        let time = |unix: i64| -> Option<Value> {
+            if old.all_day {
+                let date = zone.timestamp_opt(unix, 0).earliest()?.date_naive();
+                return Some(json!({ "date": date.format("%Y-%m-%d").to_string() }));
+            }
+            let mut time = json!({ "dateTime": rfc3339(unix).ok()? });
+            if let Some(zone) = &was.time_zone {
+                time["timeZone"] = json!(zone);
+            }
+            Some(time)
+        };
+        changes.insert("start".into(), time(now.starts_at)?);
+        changes.insert("end".into(), time(now.ends_at)?);
+    }
+    (!changes.is_empty()).then_some(Value::Object(changes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    fn perth() -> FixedOffset {
+        FixedOffset::east_opt(8 * 3600).unwrap()
+    }
+
+    fn event() -> Value {
+        json!({
+            "etag": "\"3\"",
+            "summary": "Squash",
+            "location": "Club",
+            "description": "<p>Bring <a href=\"https://x.example/r\">racquet</a></p>",
+            "start": {"dateTime": "2026-12-17T16:00:00+08:00", "timeZone": "Australia/Perth"},
+            "end": {"dateTime": "2026-12-17T17:00:00+08:00", "timeZone": "Australia/Perth"},
+            "organizer": {"email": "me@x.example", "self": true},
+            "attendees": [
+                {"email": "me@x.example", "self": true, "organizer": true},
+                {"email": "sam@x.example"}
+            ]
+        })
+    }
+
+    #[test]
+    fn an_event_reads_into_the_form() {
+        let editable = to_editable(&event()).unwrap();
+        assert_eq!(editable.draft.title, "Squash");
+        assert_eq!(editable.draft.notes, "Bring racquet (https://x.example/r)");
+        assert_eq!(editable.draft.ends_at - editable.draft.starts_at, 3600);
+        assert!(editable.has_guests);
+        assert_eq!(editable.etag(), "\"3\"");
+    }
+
+    #[test]
+    fn only_what_changed_is_sent() {
+        let was = to_editable(&event()).unwrap();
+        assert_eq!(to_changes(&was, &was.draft, &perth()), None);
+        let now = EventDraft {
+            title: "Squash with Sam ".into(),
+            starts_at: was.draft.starts_at + 1800,
+            ends_at: was.draft.ends_at + 1800,
+            ..was.draft.clone()
+        };
+        assert_eq!(
+            to_changes(&was, &now, &perth()),
+            Some(json!({
+                "summary": "Squash with Sam",
+                "start": {"dateTime": "2026-12-17T08:30:00Z", "timeZone": "Australia/Perth"},
+                "end": {"dateTime": "2026-12-17T09:30:00Z", "timeZone": "Australia/Perth"},
+            }))
+        );
+    }
+
+    #[test]
+    fn a_whole_day_event_moves_by_dates() {
+        let mut whole_day = event();
+        whole_day["start"] = json!({"date": "2026-12-21"});
+        whole_day["end"] = json!({"date": "2026-12-22"});
+        // The draft's midnights are local; the test reads them in Perth.
+        let was = to_editable(&whole_day).unwrap();
+        let day = 24 * 3600;
+        let starts = perth()
+            .with_ymd_and_hms(2026, 12, 24, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let now = EventDraft {
+            starts_at: starts,
+            ends_at: starts + 2 * day,
+            ..was.draft.clone()
+        };
+        assert_eq!(
+            to_changes(&was, &now, &perth()),
+            Some(json!({"start": {"date": "2026-12-24"}, "end": {"date": "2026-12-26"}}))
+        );
+    }
+}

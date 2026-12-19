@@ -301,3 +301,72 @@ fn run_answer_test() -> Value {
         "copies_after": copies(&after),
     })
 }
+
+/// `CALENBEAR_GOOGLE_EDIT_TEST=<file>`, with `CALENBEAR_GOOGLE_EDIT_UID` (the
+/// iCalendar UID of a test event of your own, made for this): edits it as
+/// the Details form does (a word added to the title, a place, half an hour
+/// later), reads it back, then checks a second save from the stale read is
+/// refused. Writes what happened, never the event's text.
+pub fn edit_test(out: &Path) {
+    let _ = std::fs::write(out, run_edit_test().to_string());
+}
+
+fn run_edit_test() -> Value {
+    const MARK: &str = " (edited by Calenbear)";
+    let Ok(uid) = std::env::var("CALENBEAR_GOOGLE_EDIT_UID") else {
+        return json!({ "error": "needs CALENBEAR_GOOGLE_EDIT_UID" });
+    };
+    let settings = Settings::load();
+    let Source::Mac(mac) = Source::from_env(&settings.google_accounts) else {
+        return json!({ "error": "demo data" });
+    };
+    let source = Source::Mac(mac.clone());
+    let now = chrono::Utc::now().timestamp();
+    let find = |source: &Source| -> Result<Option<calenbear_core::MergedEvent>, String> {
+        source.list_calendars()?;
+        let found: Vec<_> = source
+            .list_events(now - 86_400, now + 30 * 86_400, &Default::default())?
+            .into_iter()
+            .filter(|e| e.invite_uid.as_deref() == Some(uid.as_str()))
+            .collect();
+        Ok(calenbear_core::merge_duplicate_invites(found)
+            .into_iter()
+            .next())
+    };
+    let merged = match find(&source) {
+        Ok(Some(merged)) => merged,
+        Ok(None) => return json!({ "error": "no event with that UID in the next 30 days" }),
+        Err(error) => return json!({ "error": error }),
+    };
+    let Some(copy_id) = merged.editable_id.clone() else {
+        return json!({ "editable": false, "copies": merged.copy_ids.len() });
+    };
+    let was = match mac.read_for_editing(&copy_id) {
+        Ok(was) => was,
+        Err(error) => return json!({ "editable": true, "read": error }),
+    };
+    let edited = calenbear_core::EventDraft {
+        title: format!("{}{MARK}", was.draft.title),
+        place: "Calenbear test place".into(),
+        starts_at: was.draft.starts_at + 1800,
+        ends_at: was.draft.ends_at + 1800,
+        ..was.draft.clone()
+    };
+    let saved = mac.save_edit(&copy_id, &was, &edited);
+    let after = find(&source).ok().flatten();
+    let shown = after.as_ref().map(|m| &m.shown);
+    let stale = calenbear_core::EventDraft {
+        title: "stale".into(),
+        ..was.draft.clone()
+    };
+    json!({
+        "editable": true,
+        "has_guests": was.has_guests,
+        "saved": saved,
+        "title_marked": shown.is_some_and(|e| e.title.ends_with(MARK)),
+        "place_set": shown.is_some_and(|e| e.location.as_deref() == Some("Calenbear test place")),
+        "moved_minutes": shown.map(|e| (e.starts_at - was.draft.starts_at) / 60),
+        "length_minutes": shown.map(|e| (e.ends_at - e.starts_at) / 60),
+        "stale_save": mac.save_edit(&copy_id, &was, &stale),
+    })
+}

@@ -1,5 +1,6 @@
 //! Google Calendar, talked to directly: signing in to each Google account,
-//! reading its calendars and events, and answering invites. This is the only
+//! reading its calendars and events, answering invites and changing your
+//! own events. This is the only
 //! network code in Calenbear, and it only talks to Google's sign-in and
 //! Calendar servers: events go from Google to this process and nowhere else.
 //!
@@ -7,14 +8,16 @@
 
 mod api;
 mod convert;
+mod edit;
 mod oauth;
 mod tokens;
 
 pub use api::{Answer, GoogleError};
+pub use edit::EditableEvent;
 pub use oauth::{start_sign_in, PendingSignIn};
 pub use tokens::{forget_account, ClientFile};
 
-use calenbear_core::{CalendarEvent, CalendarInfo};
+use calenbear_core::{CalendarEvent, CalendarInfo, EventDraft};
 
 /// A signed-in Google account: its address, and what's needed to get a
 /// fresh access token for it.
@@ -94,6 +97,34 @@ impl GoogleAccount {
         let (calendar, event) =
             convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
         self.session.answer(&calendar, &event, answer)
+    }
+
+    /// The event `event_id` (one of this account's) as it is in Google now,
+    /// for the edit form.
+    pub fn read_for_editing(&self, event_id: &str) -> Result<EditableEvent, GoogleError> {
+        let (calendar, event) =
+            convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
+        let read = self.session.get_event(&calendar, &event)?;
+        edit::to_editable(&read).ok_or_else(|| GoogleError::BadAnswer("no start or end".into()))
+    }
+
+    /// Saves what `now` changes from `was` (as `read_for_editing` gave it),
+    /// emailing any guests. Fails if the event changed in Google since.
+    /// `false` when nothing changed.
+    pub fn save_edit(
+        &self,
+        event_id: &str,
+        was: &EditableEvent,
+        now: &EventDraft,
+    ) -> Result<bool, GoogleError> {
+        let (calendar, event) =
+            convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
+        let Some(changes) = edit::to_changes(was, now, &chrono::Local) else {
+            return Ok(false);
+        };
+        self.session
+            .patch_event(&calendar, &event, was.etag(), &changes, was.has_guests)?;
+        Ok(true)
     }
 }
 

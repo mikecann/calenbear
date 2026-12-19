@@ -27,6 +27,9 @@ pub enum GoogleError {
     SignedOut,
     /// An id from another account was given to this one.
     NotThisAccount,
+    /// The event changed in Google after it was read, so a change made to
+    /// what was read would undo someone else's.
+    ChangedSince,
     /// The answer wasn't what Google documents.
     BadAnswer(String),
 }
@@ -40,6 +43,9 @@ impl std::fmt::Display for GoogleError {
             }
             GoogleError::SignedOut => write!(f, "signed out of Google: sign in again"),
             GoogleError::NotThisAccount => write!(f, "that's another account's"),
+            GoogleError::ChangedSince => {
+                write!(f, "it changed in Google since you opened it: open it again")
+            }
             GoogleError::BadAnswer(e) => write!(f, "couldn't read Google's answer: {e}"),
         }
     }
@@ -94,6 +100,9 @@ fn to_error(error: ureq::Error) -> GoogleError {
                 .to_string();
             if body["error"].as_str() == Some("invalid_grant") {
                 return GoogleError::SignedOut;
+            }
+            if status == 412 {
+                return GoogleError::ChangedSince;
             }
             GoogleError::Refused { status, reason }
         }
@@ -260,11 +269,7 @@ impl Session {
         answer: Answer,
     ) -> Result<bool, GoogleError> {
         let token = self.access_token()?;
-        let url = format!(
-            "{CALENDAR}/calendars/{}/events/{}",
-            segment(calendar_id),
-            segment(event_id)
-        );
+        let url = event_url(calendar_id, event_id);
         let event = get(&token, &url, &[])?;
         let etag = event["etag"].as_str().unwrap_or("").to_string();
         let mut attendees = event["attendees"].as_array().cloned().unwrap_or_default();
@@ -293,9 +298,47 @@ impl Session {
             .map_err(to_error)?;
         Ok(true)
     }
+
+    pub fn get_event(&self, calendar_id: &str, event_id: &str) -> Result<Value, GoogleError> {
+        get(
+            &self.access_token()?,
+            &event_url(calendar_id, event_id),
+            &[],
+        )
+    }
+
+    /// Changes the fields in `changes`, only if the event is still as it
+    /// was read (`etag`), and emails the guests about it when `tell_guests`.
+    pub fn patch_event(
+        &self,
+        calendar_id: &str,
+        event_id: &str,
+        etag: &str,
+        changes: &Value,
+        tell_guests: bool,
+    ) -> Result<(), GoogleError> {
+        let token = self.access_token()?;
+        let mut request = agent()
+            .request("PATCH", &event_url(calendar_id, event_id))
+            .set("Authorization", &format!("Bearer {token}"))
+            .query("sendUpdates", if tell_guests { "all" } else { "none" });
+        if !etag.is_empty() {
+            request = request.set("If-Match", etag);
+        }
+        request.send_json(changes).map_err(to_error)?;
+        Ok(())
+    }
 }
 
-fn rfc3339(unix: i64) -> Result<String, GoogleError> {
+fn event_url(calendar_id: &str, event_id: &str) -> String {
+    format!(
+        "{CALENDAR}/calendars/{}/events/{}",
+        segment(calendar_id),
+        segment(event_id)
+    )
+}
+
+pub(crate) fn rfc3339(unix: i64) -> Result<String, GoogleError> {
     chrono::DateTime::from_timestamp(unix, 0)
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .ok_or_else(|| GoogleError::BadAnswer(format!("no such time: {unix}")))

@@ -133,8 +133,12 @@ pub fn panel_root(focus: &FocusHandle, id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .track_focus(focus)
+        // A field inside (the edit form's) takes focus on the same press,
+        // before this runs: leave it there.
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            focus_on_press.focus(window, cx);
+            if !focus_on_press.contains_focused(window, cx) {
+                focus_on_press.focus(window, cx);
+            }
         })
         .relative()
         .size_full()

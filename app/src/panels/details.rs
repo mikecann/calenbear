@@ -3,9 +3,12 @@
 use std::rc::Rc;
 
 use calenbear_core::{list_guests, list_note_links, parse_notes, MergedEvent, Participation};
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::edit_form::EditForm;
+use crate::editing::Editing;
 use crate::guests_view::render_guests;
 use crate::notes_view::{copy_without_icons, render_notes};
 use crate::panels::{panel_root, render_empty_state};
@@ -36,6 +39,10 @@ pub struct DetailsPanel {
     hovered: Option<Hovered>,
     /// The event whose whole guest list is open ("Show all").
     all_guests_for: Option<String>,
+    /// The edit form, while the store says one of your events is being
+    /// edited, and the Return-saves listeners on its fields.
+    form: Option<EditForm>,
+    _form_listeners: Vec<Subscription>,
     _store_changed: Subscription,
 }
 
@@ -49,8 +56,54 @@ impl DetailsPanel {
             _clear_copied: None,
             hovered: None,
             all_guests_for: None,
+            form: None,
+            _form_listeners: Vec::new(),
             _store_changed: store_changed,
         }
+    }
+
+    /// Opens the form when the store has read an event to edit, and drops
+    /// it when editing ends.
+    fn sync_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.store.read(cx).editing().session().cloned();
+        let Some(session) = session else {
+            self.form = None;
+            self._form_listeners.clear();
+            return;
+        };
+        if self
+            .form
+            .as_ref()
+            .is_some_and(|f| f.copy_id == session.copy_id)
+        {
+            return;
+        }
+        let form = EditForm::new(&session, window, cx);
+        self._form_listeners = form
+            .list_lines()
+            .into_iter()
+            .map(|line| {
+                cx.subscribe_in(line, window, |panel, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        panel.save(window, cx);
+                    }
+                })
+            })
+            .collect();
+        self.form = Some(form);
+    }
+
+    fn save(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else { return };
+        match form.read(cx) {
+            Ok(draft) => {
+                form.problem = None;
+                self.store
+                    .update(cx, |store, cx| store.save_edit(draft, cx));
+            }
+            Err(problem) => form.problem = Some(problem),
+        }
+        cx.notify();
     }
 
     fn show_copied(&mut self, value: String, cx: &mut Context<Self>) {
@@ -121,7 +174,8 @@ impl Focusable for DetailsPanel {
 }
 
 impl Render for DetailsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_form(window, cx);
         let root = panel_root(&self.focus, "details-panel").capture_action(copy_without_icons);
         let on_copy_in_place = self.listen_for_copies(cx);
         let on_copy_in_notes = self.listen_for_copies(cx);
@@ -145,6 +199,25 @@ impl Render for DetailsPanel {
             .map(parse_notes);
         let can_answer = store.can_answer(event);
         let answering = store.answering().clone();
+        let can_edit = store.can_edit(event);
+        let editing = store.editing().clone();
+        let form = self
+            .form
+            .as_ref()
+            .filter(|form| event.copy_ids.contains(&form.copy_id))
+            .map(|form| {
+                let save = cx.entity().downgrade();
+                let store = self.store.clone();
+                form.render(
+                    &editing,
+                    move |window, cx| {
+                        let _ = save.update(cx, |panel, cx| panel.save(window, cx));
+                    },
+                    move |_, cx| store.update(cx, |store, cx| store.close_editing(cx)),
+                )
+                .into_any_element()
+            });
+        let editing_this = form.is_some();
         let answer = match event.participation {
             Participation::Accepted => Some("Going"),
             Participation::Tentative => Some("Maybe"),
@@ -202,29 +275,38 @@ impl Render for DetailsPanel {
             .min_h_0()
             .overflow_y_scroll()
             .p(px(16.))
-            .child(
-                div()
-                    .min_w_0()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(shown.title.clone()),
-            )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .text_color(solid(theme::MUTED))
-                    .child(format_when(shown)),
-            )
-            .map(|body| {
-                if can_answer {
-                    body.child(render_answer_buttons(event, answering, self.store.clone()))
-                } else {
-                    body.children(
-                        answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)),
-                    )
-                }
+            .children(form)
+            .when(!editing_this, |body| {
+                body.child(
+                    div()
+                        .min_w_0()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(shown.title.clone()),
+                )
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .text_color(solid(theme::MUTED))
+                        .child(format_when(shown)),
+                )
             })
-            .children(place.map(|place| {
+            .when(can_edit && !editing_this, |body| {
+                body.child(render_edit_button(event, &editing, self.store.clone()))
+            })
+            .when(!editing_this, |body| {
+                body.map(|body| {
+                    if can_answer {
+                        body.child(render_answer_buttons(event, answering, self.store.clone()))
+                    } else {
+                        body.children(
+                            answer
+                                .map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)),
+                        )
+                    }
+                })
+            })
+            .children(place.filter(|_| !editing_this).map(|place| {
                 div().mt(px(10.)).child(render_notes(
                     "place",
                     &place,
@@ -233,7 +315,7 @@ impl Render for DetailsPanel {
                     on_hover_in_place,
                 ))
             }))
-            .children(link.map(|url| {
+            .children(link.filter(|_| !editing_this).map(|url| {
                 let open = url.clone();
                 let label = name_link(&url);
                 div()
@@ -267,7 +349,7 @@ impl Render for DetailsPanel {
                     },
                 ))
             })
-            .when(!notes.is_empty(), |body| {
+            .when(!notes.is_empty() && !editing_this, |body| {
                 body.child(section("Notes")).child(render_notes(
                     "notes",
                     &notes,
@@ -311,6 +393,52 @@ impl Render for DetailsPanel {
                 )
         }))
     }
+}
+
+/// "Edit" for one of your own events, or where opening it is up to.
+fn render_edit_button(
+    event: &MergedEvent,
+    editing: &Editing,
+    store: Entity<CalendarStore>,
+) -> impl IntoElement {
+    let this_one = editing
+        .copy_id()
+        .is_some_and(|id| event.copy_ids.iter().any(|c| c == id));
+    let opening = this_one && matches!(editing, Editing::Opening { .. });
+    let failure = match editing {
+        Editing::OpenFailed { reason, .. } if this_one => {
+            Some(format!("Couldn't open it: {reason}"))
+        }
+        _ => None,
+    };
+    let event = event.clone();
+    div()
+        .mt(px(8.))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(4.))
+        .child(
+            div()
+                .id("edit-event")
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(solid(theme::LINE))
+                .text_sm()
+                .text_color(solid(theme::MUTED))
+                .when(!opening, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |store, cx| store.start_editing(&event, cx));
+                        })
+                })
+                .child(if opening { "Opening…" } else { "Edit" }),
+        )
+        .children(failure.map(|reason| div().text_xs().text_color(solid(0xE5675C)).child(reason)))
 }
 
 /// Going, Maybe and Not going, with your answer lit, for an invite you can

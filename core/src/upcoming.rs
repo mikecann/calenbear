@@ -81,9 +81,11 @@ mod tests {
                 url: None,
                 participation: Participation::Accepted,
                 guests: Vec::new(),
+                editable: false,
             },
             calendar_ids: vec!["c".into()],
             copy_ids: Vec::new(),
+            editable_id: None,
             participation: Participation::Accepted,
         }
     }

@@ -52,6 +52,43 @@ pub fn parse_notes(raw: &str) -> Vec<NoteLine> {
     lines
 }
 
+/// Notes as plain text to edit. Plain notes are kept exactly; HTML notes
+/// become lines, each link's address after its words unless the words are
+/// the address.
+pub fn notes_to_text(raw: &str) -> String {
+    if !looks_like_html(raw) {
+        return raw.to_string();
+    }
+    let lines: Vec<String> = parse_html(raw)
+        .iter()
+        .map(|line| {
+            let text = spans_to_text(&line.spans);
+            match line.kind {
+                NoteLineKind::Gap => String::new(),
+                NoteLineKind::Paragraph => text,
+                NoteLineKind::Bullet { depth } => format!("{}- {text}", "  ".repeat(depth)),
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn spans_to_text(spans: &[NoteSpan]) -> String {
+    spans
+        .iter()
+        .map(|span| match &span.link {
+            Some(href) if href.starts_with(COPY_SCHEME) || *href == span.text => span.text.clone(),
+            Some(href) if href.strip_prefix("mailto:") == Some(span.text.as_str()) => {
+                span.text.clone()
+            }
+            // A long address drawn shortened is written out whole.
+            Some(href) if shorten_link(href) == span.text => href.clone(),
+            Some(href) => format!("{} ({href})", span.text),
+            None => span.text.clone(),
+        })
+        .collect()
+}
+
 /// Where a copy control's link points: clicking it copies its value rather
 /// than opening anything.
 pub const COPY_SCHEME: &str = "calenbear-copy:";
@@ -843,6 +880,18 @@ fn mark_codes(line: &mut NoteLine) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn notes_to_edit_are_plain_text_with_link_addresses_kept() {
+        let plain = "Bring *snacks*\n\nhttps://example.com/a";
+        assert_eq!(notes_to_text(plain), plain);
+        let html = "<p>Hi team<br>Agenda: <a href=\"https://docs.example/x\">the doc</a></p>\
+                    <ul><li>one</li><li>two</li></ul><p>Mail <a href=\"mailto:a@b.co\">a@b.co</a></p>";
+        assert_eq!(
+            notes_to_text(html),
+            "Hi team\nAgenda: the doc (https://docs.example/x)\n- one\n- two\nMail a@b.co"
+        );
+    }
+
     use super::*;
 
     fn plain(text: &str) -> NoteSpan {

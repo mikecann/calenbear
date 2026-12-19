@@ -4,6 +4,8 @@
 
 mod access;
 mod demo;
+mod edit_form;
+mod editing;
 mod google_check;
 mod guests_view;
 mod month_load;
@@ -37,6 +39,10 @@ fn main() {
     }
     if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_ANSWER_TEST") {
         google_check::answer_test(std::path::Path::new(&out));
+        return;
+    }
+    if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_EDIT_TEST") {
+        google_check::edit_test(std::path::Path::new(&out));
         return;
     }
     if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_CHECK") {

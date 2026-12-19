@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
-use calenbear_core::{CalendarEvent, CalendarInfo};
-use calenbear_google::{Answer, ClientFile, GoogleAccount, GoogleError};
+use calenbear_core::{CalendarEvent, CalendarInfo, EventDraft};
+use calenbear_google::{Answer, ClientFile, EditableEvent, GoogleAccount, GoogleError};
 
 use crate::demo;
 use crate::settings::find_settings_folder;
@@ -304,6 +304,33 @@ impl MacSource {
         }
         Ok(answered)
     }
+
+    fn account_of(&self, copy_id: &str) -> Result<Arc<GoogleAccount>, String> {
+        self.accounts()
+            .into_iter()
+            .find(|account| calenbear_google::is_from_account(&account.email, copy_id))
+            .ok_or_else(|| "its Google account isn't signed in".to_string())
+    }
+
+    /// The copy `copy_id` as it is in Google now, for the edit form.
+    pub fn read_for_editing(&self, copy_id: &str) -> Result<EditableEvent, String> {
+        self.account_of(copy_id)?
+            .read_for_editing(copy_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Saves the form's changes to the copy `copy_id`.
+    pub fn save_edit(
+        &self,
+        copy_id: &str,
+        was: &EditableEvent,
+        now: &EventDraft,
+    ) -> Result<(), String> {
+        self.account_of(copy_id)?
+            .save_edit(copy_id, was, now)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Which of the Mac store's accounts (by its name for them) is which Google
@@ -358,6 +385,7 @@ mod tests {
             color: 0,
             kind: CalendarKind::Regular,
             starts_hidden: false,
+            writable: false,
         }
     }
 

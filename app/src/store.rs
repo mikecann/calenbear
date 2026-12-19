@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use calenbear_core::{
-    get_local_midnight, list_visible_events, CalendarEvent, CalendarInfo, MergedEvent,
-    Participation,
+    get_local_midnight, list_visible_events, notes_to_text, CalendarEvent, CalendarInfo,
+    EventDraft, MergedEvent, Participation,
 };
 use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
 use futures::channel::{mpsc, oneshot};
@@ -16,6 +16,7 @@ use futures::StreamExt;
 use gpui_kit::*;
 
 use crate::access::{transition_access, Access, AccessEvent};
+use crate::editing::{transition_editing, EditSession, Editing, EditingEvent};
 use crate::month_load::{transition_month, MonthLoad, MonthLoadEvent};
 use crate::settings::Settings;
 use crate::source::Source;
@@ -107,6 +108,7 @@ pub struct CalendarStore {
     /// Labels of the OAuth clients in google-client.json, read at launch.
     google_clients: Vec<String>,
     answering: Answering,
+    editing: Editing,
     reads: Vec<Task<()>>,
     background_tasks: Vec<Task<()>>,
 }
@@ -133,6 +135,7 @@ impl CalendarStore {
                 .map(|(i, c)| c.label.unwrap_or_else(|| format!("Google {}", i + 1)))
                 .collect(),
             answering: Answering::Idle,
+            editing: Editing::Idle,
             reads: Vec::new(),
             background_tasks: Vec::new(),
         };
@@ -572,6 +575,156 @@ impl CalendarStore {
         before
     }
 
+    pub fn editing(&self) -> &Editing {
+        &self.editing
+    }
+
+    /// Whether `event` is yours to change from here.
+    pub fn can_edit(&self, event: &MergedEvent) -> bool {
+        event.editable_id.is_some()
+    }
+
+    fn move_editing(&mut self, event: EditingEvent, cx: &mut Context<Self>) -> bool {
+        let Ok(next) = transition_editing(self.editing.clone(), event) else {
+            return false;
+        };
+        self.editing = next;
+        cx.notify();
+        true
+    }
+
+    /// Opens the edit form for `event`, read fresh from Google so the form
+    /// starts from what's there now.
+    pub fn start_editing(&mut self, event: &MergedEvent, cx: &mut Context<Self>) {
+        let Some(copy_id) = event.editable_id.clone() else {
+            return;
+        };
+        if !self.move_editing(
+            EditingEvent::EditClicked {
+                copy_id: copy_id.clone(),
+            },
+            cx,
+        ) {
+            return;
+        }
+        let source = self.source.clone();
+        let demo_copy = self.find_copy(&copy_id);
+        let task = cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    match &source {
+                        Source::Mac(mac) => {
+                            let google = mac.read_for_editing(&copy_id)?;
+                            Ok(EditSession {
+                                copy_id,
+                                was: google.draft.clone(),
+                                has_guests: google.has_guests,
+                                google: Some(google),
+                            })
+                        }
+                        Source::Demo => {
+                            let copy = demo_copy.ok_or("it's gone")?;
+                            Ok(EditSession {
+                                copy_id,
+                                was: EventDraft {
+                                    title: copy.title,
+                                    place: copy.location.unwrap_or_default(),
+                                    notes: notes_to_text(&copy.notes.unwrap_or_default()),
+                                    starts_at: copy.starts_at,
+                                    ends_at: copy.ends_at,
+                                    all_day: copy.all_day,
+                                },
+                                has_guests: copy.guests.iter().any(|g| !g.is_me),
+                                google: None,
+                            })
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.move_editing(EditingEvent::Read(read.map(Box::new)), cx);
+            });
+        });
+        self.background_tasks.push(task);
+    }
+
+    pub fn close_editing(&mut self, cx: &mut Context<Self>) {
+        self.move_editing(EditingEvent::Closed, cx);
+    }
+
+    /// Saves the form (`now`) to Google, emailing any guests, and shows the
+    /// change straight away.
+    pub fn save_edit(&mut self, now: EventDraft, cx: &mut Context<Self>) {
+        let Some(session) = self.editing.session().cloned() else {
+            return;
+        };
+        if !self.move_editing(EditingEvent::SaveClicked, cx) {
+            return;
+        }
+        let source = self.source.clone();
+        let saving = now.clone();
+        let copy_id = session.copy_id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    match (&source, &session.google) {
+                        (Source::Mac(mac), Some(google)) => {
+                            mac.save_edit(&session.copy_id, google, &saving)
+                        }
+                        (Source::Mac(_), None) => Err("it wasn't read from Google".into()),
+                        (Source::Demo, _) => Ok(()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if saved.is_ok() {
+                    this.show_edit(&copy_id, &now);
+                }
+                this.move_editing(EditingEvent::Saved(saved), cx);
+                if this.source.is_mac() {
+                    this.read_everything(cx);
+                }
+                this.refresh_picked();
+                cx.notify();
+            });
+        });
+        self.background_tasks.push(task);
+    }
+
+    /// The copy `copy_id` from the months read.
+    fn find_copy(&self, copy_id: &str) -> Option<CalendarEvent> {
+        self.months
+            .values()
+            .flat_map(|load| load.list_events())
+            .find(|event| event.id == copy_id)
+            .cloned()
+    }
+
+    /// A saved edit, shown before Google's copy is read again.
+    fn show_edit(&mut self, copy_id: &str, now: &EventDraft) {
+        let was = self.editing.session().map(|s| s.was.clone());
+        for load in self.months.values_mut() {
+            load.edit_events(|event| {
+                if event.id != copy_id {
+                    return;
+                }
+                event.title = now.title.trim().to_string();
+                event.location = Some(now.place.trim().to_string()).filter(|p| !p.is_empty());
+                event.starts_at = now.starts_at;
+                event.ends_at = now.ends_at;
+                // Unchanged notes keep the call details Google adds.
+                if was
+                    .as_ref()
+                    .is_none_or(|was| was.notes.trim_end() != now.notes.trim_end())
+                {
+                    event.notes = Some(now.notes.trim_end().to_string()).filter(|n| !n.is_empty());
+                }
+            });
+        }
+    }
+
     pub fn picked(&self) -> Option<&MergedEvent> {
         self.picked.as_ref()
     }
@@ -582,6 +735,14 @@ impl CalendarStore {
 
     pub fn pick(&mut self, event: Option<MergedEvent>, cx: &mut Context<Self>) {
         let picked_something = event.is_some();
+        let still_editing = event.as_ref().is_some_and(|event| {
+            self.editing
+                .copy_id()
+                .is_some_and(|id| event.copy_ids.iter().any(|c| c == id))
+        });
+        if !still_editing {
+            self.move_editing(EditingEvent::Closed, cx);
+        }
         self.picked = event;
         if picked_something {
             cx.emit(StoreEvent::Picked);

@@ -15,6 +15,10 @@ pub struct CalendarInfo {
     /// don't show in Google either.
     #[serde(default)]
     pub starts_hidden: bool,
+    /// Its events can be changed from Calenbear: a Google calendar you own
+    /// or can edit. The Mac's calendars are read only.
+    #[serde(default)]
+    pub writable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +92,10 @@ pub struct CalendarEvent {
     /// The guest list, empty for an event with no guests.
     #[serde(default)]
     pub guests: Vec<Guest>,
+    /// Yours to change from Calenbear: you made it (or nobody's invited),
+    /// on a calendar you can write to.
+    #[serde(default)]
+    pub editable: bool,
 }
 
 impl CalendarEvent {
@@ -111,6 +119,8 @@ pub struct MergedEvent {
     /// Every copy's `CalendarEvent::id`, the shown one first: answering an
     /// invite sent to two of your addresses answers both.
     pub copy_ids: Vec<String>,
+    /// The copy that editing changes: the first one that's yours to change.
+    pub editable_id: Option<String>,
     /// Declined only when every copy is declined.
     pub participation: Participation,
 }

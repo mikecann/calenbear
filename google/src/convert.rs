@@ -56,6 +56,8 @@ pub(crate) fn to_calendar_info(email: &str, calendar: &Value) -> CalendarInfo {
         // Shown in Google's own calendar, or not.
         starts_hidden: calendar["selected"].as_bool() != Some(true)
             && calendar["primary"].as_bool() != Some(true),
+        writable: matches!(calendar["accessRole"].as_str(), Some("owner" | "writer"))
+            && kind == CalendarKind::Regular,
     }
 }
 
@@ -119,12 +121,25 @@ pub(crate) fn to_calendar_event(
         url: read_call_link(event),
         participation,
         guests,
+        editable: is_editable(calendar, event),
     })
+}
+
+/// Whether Calenbear can change this event: on a calendar you can write
+/// to, organised from that calendar (Google's `organizer.self` is about the
+/// calendar, not you, and is left out when false), and an ordinary event
+/// rather than a birthday or a status.
+fn is_editable(calendar: &CalendarInfo, event: &Value) -> bool {
+    calendar.writable
+        && (event["organizer"]["self"].as_bool() == Some(true) || event["organizer"].is_null())
+        && matches!(event["eventType"].as_str(), None | Some("default"))
+        && event["locked"].as_bool() != Some(true)
+        && event["privateCopy"].as_bool() != Some(true)
 }
 
 /// Unix seconds, and whether it's a whole day. A whole day starts at local
 /// midnight, as the Mac's calendar store gives it.
-fn read_time(time: &Value) -> Option<(i64, bool)> {
+pub(crate) fn read_time(time: &Value) -> Option<(i64, bool)> {
     if let Some(at) = time["dateTime"].as_str() {
         let parsed = chrono::DateTime::parse_from_rfc3339(at).ok()?;
         return Some((parsed.timestamp(), false));
@@ -253,6 +268,30 @@ mod tests {
         );
         assert!(is_from_account(ME, &event));
         assert!(!is_from_account(ME, "some-eventkit-uuid"));
+    }
+
+    #[test]
+    fn only_your_own_events_on_a_calendar_you_can_write_to_are_editable() {
+        let mine = to_calendar_info(
+            ME,
+            &json!({"id": ME, "accessRole": "owner", "primary": true}),
+        );
+        let shared = to_calendar_info(ME, &json!({"id": "team@x", "accessRole": "reader"}));
+        let when = json!({"dateTime": "2026-12-17T08:00:00+08:00"});
+        let own = json!({"id": "a", "start": when, "end": when,
+            "organizer": {"email": ME, "self": true}});
+        let invite = json!({"id": "b", "start": when, "end": when,
+            "organizer": {"email": "boss@x"},
+            "attendees": [{"email": ME, "self": true, "responseStatus": "accepted"}]});
+        let birthday = json!({"id": "c", "start": when, "end": when, "eventType": "birthday",
+            "organizer": {"email": ME, "self": true}});
+        let editable = |calendar: &CalendarInfo, event: &Value| {
+            to_calendar_event(ME, calendar, event).unwrap().editable
+        };
+        assert!(editable(&mine, &own));
+        assert!(!editable(&mine, &invite));
+        assert!(!editable(&mine, &birthday));
+        assert!(!editable(&shared, &own));
     }
 
     #[test]

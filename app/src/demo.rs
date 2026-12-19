@@ -20,6 +20,7 @@ pub fn list_demo_calendars() -> Vec<CalendarInfo> {
         color,
         kind,
         starts_hidden: false,
+        writable: kind == CalendarKind::Regular,
     };
     vec![
         calendar("me", "mike cann", PERSONAL, 0x5B8CFF, CalendarKind::Regular),
@@ -372,6 +373,11 @@ fn place_week(
                 url: None,
                 participation: e.participation,
                 guests: list_demo_guests(e.guests, e.calendar),
+                // Yours: nobody's invited, or you sent the invites.
+                editable: e.participation == Participation::NotInvited
+                    || e.guests.iter().any(|&(_, email, _, organizer)| {
+                        organizer && (email == PERSONAL || email == WORK)
+                    }),
             })
         })
 }
@@ -441,5 +447,6 @@ fn all_day(
         url: None,
         participation: Participation::NotInvited,
         guests: Vec::new(),
+        editable: ["me", "family"].contains(&calendar),
     })
 }

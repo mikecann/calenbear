@@ -103,6 +103,7 @@ mod tests {
             color: 0,
             kind: CalendarKind::Regular,
             starts_hidden: false,
+            writable: false,
         }
     }
 

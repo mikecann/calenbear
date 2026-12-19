@@ -35,6 +35,7 @@ pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEven
             None => merged.push(MergedEvent {
                 calendar_ids: vec![event.calendar_id.clone()],
                 copy_ids: vec![event.id.clone()],
+                editable_id: event.editable.then(|| event.id.clone()),
                 participation: event.participation,
                 shown: event,
             }),
@@ -71,6 +72,9 @@ fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
 fn fold_copy_into(existing: &mut MergedEvent, mut copy: CalendarEvent) {
     existing.participation = existing.participation.max(copy.participation);
     let copy_is_better = is_better_copy(&copy, &existing.shown);
+    if existing.editable_id.is_none() && copy.editable {
+        existing.editable_id = Some(copy.id.clone());
+    }
     if copy_is_better {
         share_guest_list(&mut copy, &existing.shown);
         existing.calendar_ids.insert(0, copy.calendar_id.clone());
@@ -150,6 +154,7 @@ mod tests {
             url: None,
             participation: Participation::NotInvited,
             guests: Vec::new(),
+            editable: false,
         }
     }
 

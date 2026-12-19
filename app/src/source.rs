@@ -185,7 +185,7 @@ impl MacSource {
             .into_iter()
             .filter(|c| !replaced.iter().any(|r| r.id == c.id))
             .collect();
-        let took_over = google
+        let took_over: Vec<(String, String)> = google
             .iter()
             .filter_map(|new| {
                 let old = replaced.iter().find(|old| {
@@ -194,6 +194,24 @@ impl MacSource {
                 Some((old.id.clone(), new.id.clone()))
             })
             .collect();
+        // An account the Mac had: a calendar it didn't sync (a colleague's
+        // added in Google) starts hidden, so nothing new floods the week.
+        for calendar in &mut google {
+            let account_was_on_the_mac = replaced
+                .iter()
+                .any(|old| old.account.eq_ignore_ascii_case(&calendar.account));
+            // A primary calendar's Google id is the address.
+            let is_primary = calendar
+                .id
+                .to_lowercase()
+                .ends_with(&format!("|{}", calendar.account.to_lowercase()));
+            if account_was_on_the_mac
+                && !is_primary
+                && !took_over.iter().any(|(_, new)| *new == calendar.id)
+            {
+                calendar.starts_hidden = true;
+            }
+        }
         let mut calendars = kept;
         calendars.extend(google);
         Ok(CalendarRead {

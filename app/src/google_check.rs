@@ -235,3 +235,69 @@ fn build_report() -> Value {
     }
     json!({ "accounts": accounts, "window": whole, "mac_accounts": mac_accounts })
 }
+
+/// `CALENBEAR_GOOGLE_ANSWER_TEST=<file>`, with `CALENBEAR_GOOGLE_ANSWER_UID`
+/// (an invite's iCalendar UID, of a test invite made for this) and
+/// `CALENBEAR_GOOGLE_ANSWER` (yes, maybe or no): answers it as the Details
+/// buttons do, every copy in a Google account, then reads it back and
+/// writes each copy's answer.
+pub fn answer_test(out: &Path) {
+    let _ = std::fs::write(out, run_answer_test().to_string());
+}
+
+fn run_answer_test() -> Value {
+    let (Ok(uid), Ok(answer)) = (
+        std::env::var("CALENBEAR_GOOGLE_ANSWER_UID"),
+        std::env::var("CALENBEAR_GOOGLE_ANSWER"),
+    ) else {
+        return json!({ "error": "needs CALENBEAR_GOOGLE_ANSWER_UID and CALENBEAR_GOOGLE_ANSWER" });
+    };
+    let answer = match answer.as_str() {
+        "yes" => calenbear_google::Answer::Yes,
+        "maybe" => calenbear_google::Answer::Maybe,
+        "no" => calenbear_google::Answer::No,
+        _ => return json!({ "error": "answer yes, maybe or no" }),
+    };
+    let settings = Settings::load();
+    let Source::Mac(mac) = Source::from_env(&settings.google_accounts) else {
+        return json!({ "error": "demo data" });
+    };
+    let source = Source::Mac(mac.clone());
+    let now = chrono::Utc::now().timestamp();
+    let read = |source: &Source| -> Result<Vec<calenbear_core::CalendarEvent>, String> {
+        source.list_calendars()?;
+        Ok(source
+            .list_events(now - 86_400, now + 30 * 86_400, &Default::default())?
+            .into_iter()
+            .filter(|e| e.invite_uid.as_deref() == Some(uid.as_str()))
+            .collect())
+    };
+    let before = match read(&source) {
+        Ok(found) => found,
+        Err(error) => return json!({ "error": error }),
+    };
+    let Some(merged) = list_visible_events(before.clone())
+        .into_iter()
+        .next()
+        .or_else(|| {
+            calenbear_core::merge_duplicate_invites(before.clone())
+                .into_iter()
+                .next()
+        })
+    else {
+        return json!({ "error": "no event with that UID in the next 30 days" });
+    };
+    let answered = mac.answer(&merged.copy_ids, answer);
+    let after = read(&source).unwrap_or_default();
+    let copies = |events: &[calenbear_core::CalendarEvent]| -> Vec<Value> {
+        events
+            .iter()
+            .map(|e| json!({ "from_google": e.id.starts_with("google|"), "answer": format!("{:?}", e.participation) }))
+            .collect()
+    };
+    json!({
+        "copies_before": copies(&before),
+        "answered": answered,
+        "copies_after": copies(&after),
+    })
+}

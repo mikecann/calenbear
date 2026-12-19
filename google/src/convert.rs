@@ -115,7 +115,7 @@ pub(crate) fn to_calendar_event(
         ends_at,
         all_day,
         location: text("location"),
-        notes: text("description"),
+        notes: add_call_details(text("description"), event),
         url: read_call_link(event),
         participation,
         guests,
@@ -159,6 +159,53 @@ fn read_guests(event: &Value) -> Vec<Guest> {
             }
         })
         .collect()
+}
+
+/// The call's details (link, dial-in numbers, PINs) after the notes, as
+/// the Mac's calendar store had them: Google's API keeps them out of the
+/// description, in `conferenceData`.
+fn add_call_details(notes: Option<String>, event: &Value) -> Option<String> {
+    let Some(points) = event["conferenceData"]["entryPoints"].as_array() else {
+        return notes;
+    };
+    let name = event["conferenceData"]["conferenceSolution"]["name"]
+        .as_str()
+        .unwrap_or("the call");
+    let mut lines = Vec::new();
+    for point in points {
+        let uri = point["uri"].as_str().unwrap_or_default();
+        let label = point["label"].as_str().unwrap_or(uri);
+        let pin = point["pin"]
+            .as_str()
+            .or_else(|| point["passcode"].as_str())
+            .or_else(|| point["meetingCode"].as_str());
+        match point["entryPointType"].as_str() {
+            Some("video") => lines.push(format!("Join with {name}: {uri}")),
+            Some("phone") => lines.push(match pin {
+                Some(pin) => format!("Or dial: {} PIN: {pin}#", label.trim_start_matches("tel:")),
+                None => format!("Or dial: {}", label.trim_start_matches("tel:")),
+            }),
+            Some("more") => lines.push(format!("More phone numbers: {uri}")),
+            _ => {}
+        }
+    }
+    // Some organisers paste the details into the description as well.
+    let already = |line: &String| {
+        notes.as_deref().is_some_and(|n| {
+            line.split_once(": ")
+                .is_some_and(|(_, rest)| n.contains(rest))
+        })
+    };
+    lines.retain(|line| !already(line));
+    if lines.is_empty() {
+        return notes;
+    }
+    Some(match notes {
+        // HTML notes ignore line breaks.
+        Some(notes) if notes.contains('<') => format!("{notes}<br><br>{}", lines.join("<br>")),
+        Some(notes) => format!("{notes}\n\n{}", lines.join("\n")),
+        None => lines.join("\n"),
+    })
 }
 
 /// Meet's link, or the video link of whatever call the event has.
@@ -256,6 +303,39 @@ mod tests {
         assert!(converted.guests[1].is_me);
         assert!(converted.guests[2].optional);
         assert_eq!(converted.guests[2].answer, GuestAnswer::Pending);
+    }
+
+    #[test]
+    fn call_details_follow_the_notes() {
+        let event = json!({
+            "id": "m", "summary": "Sync", "description": "Bring numbers",
+            "start": {"dateTime": "2026-12-17T08:00:00Z"}, "end": {"dateTime": "2026-12-17T09:00:00Z"},
+            "conferenceData": {
+                "conferenceSolution": {"name": "Google Meet"},
+                "entryPoints": [
+                    {"entryPointType": "video", "uri": "https://meet.google.com/abc-defg-hij"},
+                    {"entryPointType": "phone", "uri": "tel:+1-555-0100", "label": "+1 555-0100", "pin": "123456"},
+                    {"entryPointType": "more", "uri": "https://tel.meet/abc-defg-hij?pin=1"}
+                ]
+            }
+        });
+        let notes = to_calendar_event(ME, &calendar(), &event)
+            .unwrap()
+            .notes
+            .unwrap();
+        assert_eq!(
+            notes,
+            "Bring numbers\n\nJoin with Google Meet: https://meet.google.com/abc-defg-hij\n\
+             Or dial: +1 555-0100 PIN: 123456#\nMore phone numbers: https://tel.meet/abc-defg-hij?pin=1"
+        );
+        let mut pasted = event.clone();
+        pasted["description"] = json!("<p>Join: https://meet.google.com/abc-defg-hij</p>");
+        let notes = to_calendar_event(ME, &calendar(), &pasted)
+            .unwrap()
+            .notes
+            .unwrap();
+        assert!(notes.starts_with("<p>Join"));
+        assert_eq!(notes.matches("meet.google.com/abc-defg-hij").count(), 1);
     }
 
     #[test]

@@ -35,6 +35,10 @@ fn main() {
         google_check::sign_in(std::path::Path::new(&out));
         return;
     }
+    if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_ANSWER_TEST") {
+        google_check::answer_test(std::path::Path::new(&out));
+        return;
+    }
     if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_CHECK") {
         google_check::check(std::path::Path::new(&out));
         return;

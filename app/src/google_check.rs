@@ -159,5 +159,19 @@ fn build_report() -> Value {
             }
         }
     }
-    json!({ "accounts": accounts, "window": whole })
+    // How the Mac's store names its accounts (labels only, no calendar
+    // titles), and which hold a calendar named after a signed-in address.
+    let mut mac_accounts: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    for calendar in &mac_calendars {
+        let entry = mac_accounts.entry(calendar.account.clone()).or_default();
+        entry.0 += 1;
+        if let Some(email) = settings
+            .google_accounts
+            .iter()
+            .find(|e| e.eq_ignore_ascii_case(&calendar.title))
+        {
+            entry.1.push(email.clone());
+        }
+    }
+    json!({ "accounts": accounts, "window": whole, "mac_accounts": mac_accounts })
 }

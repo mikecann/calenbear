@@ -294,9 +294,13 @@ impl MacSource {
                 .iter()
                 .filter(|id| calenbear_google::is_from_account(&account.email, id))
             {
-                account.answer(id, answer).map_err(|e| e.to_string())?;
-                answered += 1;
+                if account.answer(id, answer).map_err(|e| e.to_string())? {
+                    answered += 1;
+                }
             }
+        }
+        if answered == 0 {
+            return Err("none of its copies is an invite to you".into());
         }
         Ok(answered)
     }

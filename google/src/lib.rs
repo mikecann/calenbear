@@ -88,8 +88,9 @@ impl GoogleAccount {
     }
 
     /// Answers the invite `event_id` (a `CalendarEvent::id` from this
-    /// account) as you, and tells the organizer.
-    pub fn answer(&self, event_id: &str, answer: Answer) -> Result<(), GoogleError> {
+    /// account) as you, and tells the organizer. `false` when you aren't
+    /// invited in this copy.
+    pub fn answer(&self, event_id: &str, answer: Answer) -> Result<bool, GoogleError> {
         let (calendar, event) =
             convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
         self.session.answer(&calendar, &event, answer)

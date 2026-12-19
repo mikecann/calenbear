@@ -250,13 +250,15 @@ impl Session {
 
     /// Sets your answer on the invite and tells the organizer. Sends the
     /// whole guest list back with only your answer changed, and only if the
-    /// event hasn't changed since it was read (its etag).
+    /// event hasn't changed since it was read (its etag). `false` when this
+    /// copy isn't one you're invited to (the organizer's own, a shared
+    /// calendar's), so there's nothing to answer in it.
     pub fn answer(
         &self,
         calendar_id: &str,
         event_id: &str,
         answer: Answer,
-    ) -> Result<(), GoogleError> {
+    ) -> Result<bool, GoogleError> {
         let token = self.access_token()?;
         let url = format!(
             "{CALENDAR}/calendars/{}/events/{}",
@@ -268,11 +270,9 @@ impl Session {
         let mut attendees = event["attendees"].as_array().cloned().unwrap_or_default();
         let Some(me) = attendees
             .iter_mut()
-            .find(|a| a["self"].as_bool() == Some(true))
+            .find(|a| a["self"].as_bool() == Some(true) && a["organizer"].as_bool() != Some(true))
         else {
-            return Err(GoogleError::BadAnswer(
-                "you aren't on its guest list".into(),
-            ));
+            return Ok(false);
         };
         me["responseStatus"] = Value::from(answer.as_google());
         // With a guest list too long for Google to send, it takes your own
@@ -291,7 +291,7 @@ impl Session {
         request
             .send_json(serde_json::json!({ "attendees": attendees }))
             .map_err(to_error)?;
-        Ok(())
+        Ok(true)
     }
 }
 

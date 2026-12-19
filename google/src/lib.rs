@@ -1,0 +1,76 @@
+//! Google Calendar, talked to directly: signing in to each Google account,
+//! reading its calendars and events, and answering invites. This is the only
+//! network code in Calenbear, and it only talks to Google's sign-in and
+//! Calendar servers: events go from Google to this process and nowhere else.
+//!
+//! Everything here blocks: call it off the main thread.
+
+mod api;
+mod convert;
+mod oauth;
+mod tokens;
+
+pub use api::{Answer, GoogleError};
+pub use oauth::{start_sign_in, PendingSignIn};
+pub use tokens::{forget_account, ClientFile};
+
+use calenbear_core::{CalendarEvent, CalendarInfo};
+
+/// A signed-in Google account: its address, and what's needed to get a
+/// fresh access token for it.
+pub struct GoogleAccount {
+    pub email: String,
+    session: api::Session,
+}
+
+impl GoogleAccount {
+    /// The account as signed in before, from the keychain. `None` when it
+    /// isn't there (signed out, or another Mac).
+    pub fn load(client: &ClientFile, email: &str) -> Option<Self> {
+        let refresh_token = tokens::read_refresh_token(email)?;
+        Some(Self {
+            email: email.to_string(),
+            session: api::Session::new(client.clone(), refresh_token),
+        })
+    }
+
+    /// The account's calendars, each id prefixed so it can't clash with
+    /// another account's or the Mac's.
+    pub fn list_calendars(&self) -> Result<Vec<CalendarInfo>, GoogleError> {
+        let listed = self.session.list_calendars()?;
+        Ok(listed
+            .iter()
+            .map(|calendar| convert::to_calendar_info(&self.email, calendar))
+            .collect())
+    }
+
+    /// Every occurrence overlapping `[starts_at, ends_at)` in `calendar`, one
+    /// of this account's (`CalendarInfo::id` from `list_calendars`).
+    pub fn list_events(
+        &self,
+        calendar: &CalendarInfo,
+        starts_at: i64,
+        ends_at: i64,
+    ) -> Result<Vec<CalendarEvent>, GoogleError> {
+        let google_id = convert::google_calendar_id(&self.email, &calendar.id)
+            .ok_or(GoogleError::NotThisAccount)?;
+        let listed = self.session.list_events(google_id, starts_at, ends_at)?;
+        Ok(listed
+            .iter()
+            .filter_map(|event| convert::to_calendar_event(&self.email, calendar, event))
+            .collect())
+    }
+
+    /// Answers the invite `event_id` (a `CalendarEvent::id` from this
+    /// account) as you, and tells the organizer.
+    pub fn answer(&self, event_id: &str, answer: Answer) -> Result<(), GoogleError> {
+        let (calendar, event) =
+            convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
+        self.session.answer(&calendar, &event, answer)
+    }
+}
+
+/// Whether a calendar or event id is one of this account's.
+pub fn is_from_account(email: &str, id: &str) -> bool {
+    convert::is_from_account(email, id)
+}

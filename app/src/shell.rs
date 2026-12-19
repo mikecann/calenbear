@@ -17,7 +17,7 @@ use threadbear_dock::{
 use crate::access::Access;
 use crate::panels::{PanelKind, PanelView};
 use crate::settings::find_settings_folder;
-use crate::store::{CalendarStore, StoreEvent};
+use crate::store::{CalendarStore, GoogleSignIn, StoreEvent};
 use crate::theme::{self, solid};
 
 actions!(
@@ -242,23 +242,33 @@ impl Shell {
                 .or_default()
                 .push(calendar);
         }
+        let google_accounts: Vec<String> = store.google_accounts().to_vec();
+        let can_sign_in = store.can_sign_in_to_google();
+        let problems = store.google_problems();
         let groups: Vec<AnyElement> = by_account
             .into_iter()
             .map(|(account, calendars)| {
+                let is_google = google_accounts
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(account));
+                let problem = problems
+                    .iter()
+                    .find(|(email, _)| email.eq_ignore_ascii_case(account))
+                    .map(|(_, problem)| problem.clone());
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(1.))
                     .mb(px(14.))
-                    .child(
+                    .child(self.render_account_heading(account, is_google))
+                    .children(problem.map(|problem| {
                         div()
                             .px(px(6.))
                             .pb(px(4.))
                             .text_xs()
-                            .text_color(solid(theme::MUTED))
-                            .truncate()
-                            .child(account.to_string()),
-                    )
+                            .text_color(solid(0xE5675C))
+                            .child(problem)
+                    }))
                     .children(
                         calendars
                             .into_iter()
@@ -290,11 +300,95 @@ impl Shell {
                     .min_h_0()
                     .px(px(10.))
                     .overflow_y_scroll()
-                    .children(groups),
+                    .children(groups)
+                    .when(is_granted && can_sign_in, |list| {
+                        list.child(self.render_google_sign_in(cx))
+                    }),
             )
             .when(is_granted, |sidebar| {
                 sidebar.child(self.render_panel_buttons(cx))
             })
+    }
+
+    /// An account's name over its calendars; a Google account read from
+    /// Google says so, with a way to sign out on hover.
+    fn render_account_heading(&self, account: &str, is_google: bool) -> impl IntoElement {
+        let email = account.to_string();
+        let store = self.store.clone();
+        div()
+            .id(SharedString::from(format!("account-{account}")))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(6.))
+            .pb(px(4.))
+            .text_xs()
+            .text_color(solid(theme::MUTED))
+            .child(div().min_w_0().truncate().child(account.to_string()))
+            .when(is_google, |heading| {
+                heading.child(
+                    div()
+                        .id(SharedString::from(format!("sign-out-{account}")))
+                        .flex_none()
+                        .text_color(solid(theme::FAINT))
+                        .cursor_pointer()
+                        .hover(|tag| tag.text_color(solid(theme::TEXT)))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::ui::TipText("Read from Google. Click to sign out.".into())
+                            })
+                            .into()
+                        })
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |store, cx| store.sign_out_of_google(&email, cx));
+                        })
+                        .child("Google"),
+                )
+            })
+    }
+
+    /// "Connect a Google account", and where a sign-in is up to.
+    fn render_google_sign_in(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.store.read(cx).google_sign_in().clone();
+        let store = self.store.clone();
+        let (label, note) = match &state {
+            GoogleSignIn::Idle => ("Connect a Google account", None),
+            GoogleSignIn::Waiting => (
+                "Waiting for Google…",
+                Some("Finish signing in in your browser.".to_string()),
+            ),
+            GoogleSignIn::Failed(reason) => ("Connect a Google account", Some(reason.clone())),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .mb(px(14.))
+            .child(
+                div()
+                    .id("google-sign-in")
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .text_xs()
+                    .text_color(solid(theme::MUTED))
+                    .cursor_pointer()
+                    .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |store, cx| store.sign_in_to_google(cx));
+                    })
+                    .child(format!("+ {label}")),
+            )
+            .children(note.map(|note| {
+                div()
+                    .px(px(6.))
+                    .text_xs()
+                    .text_color(solid(match state {
+                        GoogleSignIn::Failed(_) => 0xE5675C,
+                        _ => theme::FAINT,
+                    }))
+                    .child(note)
+            }))
     }
 
     fn render_calendar_row(

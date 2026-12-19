@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use calenbear_core::{
     get_local_midnight, list_visible_events, CalendarEvent, CalendarInfo, MergedEvent,
+    Participation,
 };
 use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
 use futures::channel::{mpsc, oneshot};
@@ -25,6 +26,60 @@ const CHANGE_SETTLE: Duration = Duration::from_millis(300);
 /// How often the panels redraw for the time passing (the now line, "in 5
 /// min").
 const CLOCK_TICK: Duration = Duration::from_secs(30);
+/// How often Google is asked again: it doesn't say when something changes,
+/// as the Mac's calendar store does.
+const GOOGLE_POLL: Duration = Duration::from_secs(90);
+/// How long a Google sign-in waits for the browser to come back.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
+
+/// Where adding a Google account is up to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoogleSignIn {
+    Idle,
+    /// The browser is open on Google's page.
+    Waiting,
+    Failed(String),
+}
+
+/// What answering an invite is up to, for the event being answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answering {
+    Idle,
+    Sending {
+        event_id: String,
+        answer: AnswerChoice,
+    },
+    Failed {
+        event_id: String,
+        reason: String,
+    },
+}
+
+/// Yes, maybe or no, as the Details buttons offer them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerChoice {
+    Yes,
+    Maybe,
+    No,
+}
+
+impl AnswerChoice {
+    fn to_google(self) -> calenbear_google::Answer {
+        match self {
+            AnswerChoice::Yes => calenbear_google::Answer::Yes,
+            AnswerChoice::Maybe => calenbear_google::Answer::Maybe,
+            AnswerChoice::No => calenbear_google::Answer::No,
+        }
+    }
+
+    fn to_participation(self) -> Participation {
+        match self {
+            AnswerChoice::Yes => Participation::Accepted,
+            AnswerChoice::Maybe => Participation::Tentative,
+            AnswerChoice::No => Participation::Declined,
+        }
+    }
+}
 
 /// A month, by its first day.
 type MonthKey = NaiveDate;
@@ -48,6 +103,8 @@ pub struct CalendarStore {
     wanted: BTreeSet<MonthKey>,
     next_generation: u64,
     picked: Option<MergedEvent>,
+    google_sign_in: GoogleSignIn,
+    answering: Answering,
     reads: Vec<Task<()>>,
     background_tasks: Vec<Task<()>>,
 }
@@ -56,21 +113,24 @@ impl EventEmitter<StoreEvent> for CalendarStore {}
 
 impl CalendarStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let source = Source::from_env();
+        let settings = Settings::load();
+        let source = Source::from_env(&settings.google_accounts);
         let mut store = Self {
-            source,
+            source: source.clone(),
             access: Access::Checking,
-            settings: Settings::load(),
+            settings,
             calendars: Vec::new(),
             months: BTreeMap::new(),
             wanted: BTreeSet::new(),
             next_generation: 0,
             picked: None,
+            google_sign_in: GoogleSignIn::Idle,
+            answering: Answering::Idle,
             reads: Vec::new(),
             background_tasks: Vec::new(),
         };
         let status = match source {
-            Source::Mac => calenbear_eventkit::read_access_status(),
+            Source::Mac(_) => calenbear_eventkit::read_access_status(),
             Source::Demo => calenbear_eventkit::AccessStatus::Granted,
         };
         store.move_access(AccessEvent::StatusRead(status), cx);
@@ -89,6 +149,7 @@ impl CalendarStore {
         self.access = next;
         if next == Access::Granted {
             self.watch_calendar_changes(cx);
+            self.poll_google(cx);
             self.read_everything(cx);
         }
         cx.notify();
@@ -126,7 +187,7 @@ impl CalendarStore {
     /// Reads everything again whenever the calendar store changes (a sync,
     /// an edit in another app), once per burst of changes.
     fn watch_calendar_changes(&mut self, cx: &mut Context<Self>) {
-        if self.source != Source::Mac {
+        if !self.source.is_mac() {
             return;
         }
         let (changed_tx, mut changed_rx) = mpsc::unbounded::<()>();
@@ -148,6 +209,26 @@ impl CalendarStore {
         self.background_tasks.push(task);
     }
 
+    /// Reads everything again every so often while Google accounts are
+    /// signed in.
+    fn poll_google(&mut self, cx: &mut Context<Self>) {
+        if !self.source.is_mac() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(GOOGLE_POLL).await;
+            let alive = this.update(cx, |this, cx| {
+                if !this.settings.google_accounts.is_empty() {
+                    this.read_everything(cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        });
+        self.background_tasks.push(task);
+    }
+
     fn read_everything(&mut self, cx: &mut Context<Self>) {
         self.read_calendars(cx);
         let wanted: Vec<MonthKey> = self.wanted.iter().copied().collect();
@@ -157,7 +238,7 @@ impl CalendarStore {
     }
 
     fn read_calendars(&mut self, cx: &mut Context<Self>) {
-        let source = self.source;
+        let source = self.source.clone();
         let task = cx.spawn(async move |this, cx| {
             let read = cx
                 .background_executor()
@@ -165,10 +246,24 @@ impl CalendarStore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // A failed read keeps the list it had; the months say why.
-                let Ok(mut calendars) = read else { return };
+                let Ok(read) = read else { return };
+                let mut calendars = read.calendars;
                 calendars.sort_by(|a, b| (&a.account, &a.title).cmp(&(&b.account, &b.title)));
-                if this.settings.note_new_calendars(&calendars) {
+                let had_new = calendars
+                    .iter()
+                    .any(|c| !this.settings.seen_calendar_ids.contains(&c.id));
+                if this
+                    .settings
+                    .note_new_calendars(&calendars, &read.took_over)
+                {
                     this.settings.save();
+                }
+                // Months read before Google's calendars were known lack them.
+                if had_new {
+                    let wanted: Vec<MonthKey> = this.wanted.iter().copied().collect();
+                    for month in wanted {
+                        this.read_month(month, cx);
+                    }
                 }
                 this.calendars = calendars;
                 cx.notify();
@@ -187,11 +282,12 @@ impl CalendarStore {
         let Ok(state) = started else { return };
         self.months.insert(month, state);
         let (starts_at, ends_at) = find_month_bounds(month);
-        let source = self.source;
+        let source = self.source.clone();
+        let hidden = self.settings.hidden_calendar_ids.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { source.list_events(starts_at, ends_at) })
+                .spawn(async move { source.list_events(starts_at, ends_at, &hidden) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let finished = transition_month(
@@ -270,12 +366,197 @@ impl CalendarStore {
 
     pub fn toggle_calendar(&mut self, calendar_id: &str, cx: &mut Context<Self>) {
         let hidden = &mut self.settings.hidden_calendar_ids;
-        if !hidden.remove(calendar_id) {
+        let shown = hidden.remove(calendar_id);
+        if !shown {
             hidden.insert(calendar_id.to_string());
         }
         self.settings.save();
+        // Hidden Google calendars aren't read, so one turned on is read now.
+        if shown && calendar_id.starts_with("google|") {
+            self.read_everything(cx);
+        }
         self.refresh_picked();
         cx.notify();
+    }
+
+    pub fn google_accounts(&self) -> &[String] {
+        &self.settings.google_accounts
+    }
+
+    /// Whether a Google account can be added here (not on demo data).
+    pub fn can_sign_in_to_google(&self) -> bool {
+        self.source.is_mac()
+    }
+
+    pub fn google_sign_in(&self) -> &GoogleSignIn {
+        &self.google_sign_in
+    }
+
+    /// What last went wrong reading each Google account.
+    pub fn google_problems(&self) -> Vec<(String, String)> {
+        match &self.source {
+            Source::Mac(mac) => mac.problems(),
+            Source::Demo => Vec::new(),
+        }
+    }
+
+    pub fn answering(&self) -> &Answering {
+        &self.answering
+    }
+
+    /// Whether `event` can be answered from here: an invite in a Google
+    /// account (or demo data, where answers stay in memory).
+    pub fn can_answer(&self, event: &MergedEvent) -> bool {
+        event.participation != Participation::NotInvited
+            && match &self.source {
+                Source::Mac(_) => event.copy_ids.iter().any(|id| {
+                    self.settings
+                        .google_accounts
+                        .iter()
+                        .any(|email| calenbear_google::is_from_account(email, id))
+                }),
+                Source::Demo => true,
+            }
+    }
+
+    /// Opens Google's sign-in page in the browser, and adds the account once
+    /// it comes back.
+    pub fn sign_in_to_google(&mut self, cx: &mut Context<Self>) {
+        let Source::Mac(mac) = self.source.clone() else {
+            return;
+        };
+        if self.google_sign_in == GoogleSignIn::Waiting {
+            return;
+        }
+        let Some(client) = crate::source::load_client() else {
+            self.google_sign_in = GoogleSignIn::Failed(
+                "Google sign-in isn't set up: there's no google-client.json".into(),
+            );
+            cx.notify();
+            return;
+        };
+        let pending = match calenbear_google::start_sign_in(&client, None) {
+            Ok(pending) => pending,
+            Err(reason) => {
+                self.google_sign_in = GoogleSignIn::Failed(reason);
+                cx.notify();
+                return;
+            }
+        };
+        cx.open_url(&pending.url);
+        self.google_sign_in = GoogleSignIn::Waiting;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { pending.finish(SIGN_IN_WAIT) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(email) => {
+                        this.google_sign_in = GoogleSignIn::Idle;
+                        if !this.settings.google_accounts.contains(&email) {
+                            this.settings.google_accounts.push(email);
+                            this.settings.save();
+                        }
+                        mac.sign_in_accounts(&this.settings.google_accounts);
+                        this.read_everything(cx);
+                    }
+                    Err(reason) => this.google_sign_in = GoogleSignIn::Failed(reason),
+                }
+                cx.notify();
+            });
+        });
+        self.background_tasks.push(task);
+    }
+
+    pub fn sign_out_of_google(&mut self, email: &str, cx: &mut Context<Self>) {
+        let Source::Mac(mac) = self.source.clone() else {
+            return;
+        };
+        self.settings.google_accounts.retain(|e| e != email);
+        self.settings.save();
+        calenbear_google::forget_account(email);
+        mac.sign_in_accounts(&self.settings.google_accounts);
+        self.read_everything(cx);
+        cx.notify();
+    }
+
+    /// Answers the picked invite (every copy of it in a Google account).
+    /// Shows the answer straight away, and puts it back if Google says no.
+    pub fn answer(&mut self, event: &MergedEvent, choice: AnswerChoice, cx: &mut Context<Self>) {
+        if matches!(self.answering, Answering::Sending { .. }) {
+            return;
+        }
+        let event_id = event.shown.id.clone();
+        let copy_ids = event.copy_ids.clone();
+        let before: Vec<(String, Participation)> =
+            self.set_participation(&copy_ids, choice.to_participation());
+        self.answering = Answering::Sending {
+            event_id: event_id.clone(),
+            answer: choice,
+        };
+        self.refresh_picked();
+        cx.notify();
+        let source = self.source.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match &source {
+                        Source::Mac(mac) => mac.answer(&copy_ids, choice.to_google()).map(|_| ()),
+                        Source::Demo => Ok(()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.answering = Answering::Idle;
+                        if this.source.is_mac() {
+                            this.read_everything(cx);
+                        }
+                    }
+                    Err(reason) => {
+                        for (id, participation) in before {
+                            this.set_participation(&[id], participation);
+                        }
+                        this.answering = Answering::Failed { event_id, reason };
+                    }
+                }
+                this.refresh_picked();
+                cx.notify();
+            });
+        });
+        self.background_tasks.push(task);
+    }
+
+    /// Sets your answer on these copies in the months read, returning what
+    /// each had.
+    fn set_participation(
+        &mut self,
+        copy_ids: &[String],
+        participation: Participation,
+    ) -> Vec<(String, Participation)> {
+        let mut before = Vec::new();
+        for load in self.months.values_mut() {
+            load.edit_events(|event| {
+                if copy_ids.contains(&event.id) {
+                    before.push((event.id.clone(), event.participation));
+                    event.participation = participation;
+                    for guest in event.guests.iter_mut().filter(|g| g.is_me) {
+                        guest.answer = match participation {
+                            Participation::Accepted => calenbear_core::GuestAnswer::Accepted,
+                            Participation::Tentative => calenbear_core::GuestAnswer::Tentative,
+                            Participation::Declined => calenbear_core::GuestAnswer::Declined,
+                            _ => calenbear_core::GuestAnswer::Pending,
+                        };
+                    }
+                }
+            });
+        }
+        before.dedup_by(|a, b| a.0 == b.0);
+        before
     }
 
     pub fn picked(&self) -> Option<&MergedEvent> {

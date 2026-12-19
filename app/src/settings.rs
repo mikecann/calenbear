@@ -16,6 +16,9 @@ pub struct Settings {
     /// your choice after that sticks.
     #[serde(default)]
     pub seen_calendar_ids: BTreeSet<String>,
+    /// Google accounts signed in (their sign-ins are in the keychain).
+    #[serde(default)]
+    pub google_accounts: Vec<String>,
 }
 
 impl Settings {
@@ -39,16 +42,32 @@ impl Settings {
     /// Gives calendars seen for the first time their default. A calendar
     /// named after another account's address is that account seen through a
     /// free/busy share (all "busy"), so it starts hidden when the account
-    /// itself is on the Mac too. Returns whether anything changed.
-    pub fn note_new_calendars(&mut self, calendars: &[CalendarInfo]) -> bool {
+    /// itself is on the Mac too. One that took over from another (a Google
+    /// calendar now read from Google, in `took_over` as (old id, new id))
+    /// keeps the old one's choice. Returns whether anything changed.
+    pub fn note_new_calendars(
+        &mut self,
+        calendars: &[CalendarInfo],
+        took_over: &[(String, String)],
+    ) -> bool {
         let accounts: BTreeSet<&str> = calendars.iter().map(|c| c.account.as_str()).collect();
         let mut changed = false;
         for calendar in calendars {
             if self.seen_calendar_ids.insert(calendar.id.clone()) {
                 changed = true;
-                let is_shadow = calendar.title != calendar.account
-                    && accounts.contains(calendar.title.as_str());
-                if is_shadow {
+                let old = took_over
+                    .iter()
+                    .find(|(_, new)| *new == calendar.id)
+                    .filter(|(old, _)| self.seen_calendar_ids.contains(old));
+                let hide = match old {
+                    Some((old, _)) => self.hidden_calendar_ids.contains(old),
+                    None => {
+                        calendar.starts_hidden
+                            || calendar.title != calendar.account
+                                && accounts.contains(calendar.title.as_str())
+                    }
+                };
+                if hide {
                     self.hidden_calendar_ids.insert(calendar.id.clone());
                 }
             }
@@ -83,6 +102,7 @@ mod tests {
             account: account.into(),
             color: 0,
             kind: CalendarKind::Regular,
+            starts_hidden: false,
         }
     }
 
@@ -94,7 +114,7 @@ mod tests {
             calendar("me", "mike cann", "mike@example.com"),
         ];
         let mut settings = Settings::default();
-        assert!(settings.note_new_calendars(&calendars));
+        assert!(settings.note_new_calendars(&calendars, &[]));
         assert_eq!(
             settings.hidden_calendar_ids.iter().collect::<Vec<_>>(),
             vec!["shadow"]
@@ -102,17 +122,45 @@ mod tests {
 
         settings.hidden_calendar_ids.clear();
         assert!(
-            !settings.note_new_calendars(&calendars),
+            !settings.note_new_calendars(&calendars, &[]),
             "your choice sticks"
         );
         assert!(settings.hidden_calendar_ids.is_empty());
     }
 
     #[test]
+    fn a_calendar_read_from_google_keeps_the_choice_made_on_the_mac() {
+        let mac = [
+            calendar("uuid-team", "Team", "me@x"),
+            calendar("uuid-me", "me@x", "me@x"),
+        ];
+        let mut settings = Settings::default();
+        settings.note_new_calendars(&mac, &[]);
+        settings.hidden_calendar_ids.insert("uuid-team".into());
+        let mut extra = calendar("google|me@x|extra", "Extra", "me@x");
+        extra.starts_hidden = true;
+        let google = [
+            calendar("google|me@x|team", "Team", "me@x"),
+            calendar("google|me@x|me@x", "me@x", "me@x"),
+            extra,
+        ];
+        let took_over = [
+            ("uuid-team".to_string(), "google|me@x|team".to_string()),
+            ("uuid-me".to_string(), "google|me@x|me@x".to_string()),
+        ];
+        settings.note_new_calendars(&google, &took_over);
+        let hidden: Vec<&String> = settings.hidden_calendar_ids.iter().collect();
+        assert_eq!(
+            hidden,
+            ["google|me@x|extra", "google|me@x|team", "uuid-team"]
+        );
+    }
+
+    #[test]
     fn a_shadow_stays_when_its_account_isnt_on_the_mac() {
         let calendars = [calendar("shadow", "mike@work.example", "mike@example.com")];
         let mut settings = Settings::default();
-        settings.note_new_calendars(&calendars);
+        settings.note_new_calendars(&calendars, &[]);
         assert!(settings.hidden_calendar_ids.is_empty());
     }
 }

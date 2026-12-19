@@ -1,0 +1,296 @@
+//! Google's JSON as Calenbear's own types. Ids carry the account and the
+//! Google calendar (`google|<address>|<calendar>[|<event>]`) so a reply can
+//! find its way back, and so two accounts' ids never clash.
+
+use calenbear_core::{
+    CalendarEvent, CalendarInfo, CalendarKind, Guest, GuestAnswer, Participation,
+};
+use chrono::{Local, NaiveDate};
+use serde_json::Value;
+
+const PREFIX: &str = "google";
+
+pub(crate) fn calendar_id(email: &str, google_id: &str) -> String {
+    format!("{PREFIX}|{email}|{google_id}")
+}
+
+/// The Google calendar id inside one of this account's calendar ids.
+pub(crate) fn google_calendar_id<'a>(email: &str, id: &'a str) -> Option<&'a str> {
+    let rest = id.strip_prefix(PREFIX)?.strip_prefix('|')?;
+    let rest = rest.strip_prefix(email)?.strip_prefix('|')?;
+    Some(rest.split('|').next().unwrap_or(rest))
+}
+
+/// The Google calendar and event inside one of this account's event ids.
+pub(crate) fn google_event_id(email: &str, id: &str) -> Option<(String, String)> {
+    let rest = id.strip_prefix(PREFIX)?.strip_prefix('|')?;
+    let rest = rest.strip_prefix(email)?.strip_prefix('|')?;
+    let (calendar, event) = rest.split_once('|')?;
+    Some((calendar.to_string(), event.to_string()))
+}
+
+pub(crate) fn is_from_account(email: &str, id: &str) -> bool {
+    google_calendar_id(email, id).is_some()
+}
+
+pub(crate) fn to_calendar_info(email: &str, calendar: &Value) -> CalendarInfo {
+    let google_id = calendar["id"].as_str().unwrap_or_default();
+    let title = calendar["summaryOverride"]
+        .as_str()
+        .or_else(|| calendar["summary"].as_str())
+        .unwrap_or(google_id);
+    let kind =
+        if google_id.contains("#holiday@") || google_id.ends_with("@import.calendar.google.com") {
+            CalendarKind::Subscription
+        } else if google_id.starts_with("addressbook#contacts@") {
+            CalendarKind::Birthdays
+        } else {
+            CalendarKind::Regular
+        };
+    CalendarInfo {
+        id: calendar_id(email, google_id),
+        title: title.to_string(),
+        account: email.to_string(),
+        color: read_color(calendar["backgroundColor"].as_str()).unwrap_or(0x5B8CFF),
+        kind,
+        // Shown in Google's own calendar, or not.
+        starts_hidden: calendar["selected"].as_bool() != Some(true)
+            && calendar["primary"].as_bool() != Some(true),
+    }
+}
+
+fn read_color(hex: Option<&str>) -> Option<u32> {
+    u32::from_str_radix(hex?.strip_prefix('#')?, 16).ok()
+}
+
+/// One occurrence, or `None` for what the calendar doesn't show: cancelled
+/// occurrences and working-location markers.
+pub(crate) fn to_calendar_event(
+    email: &str,
+    calendar: &CalendarInfo,
+    event: &Value,
+) -> Option<CalendarEvent> {
+    if event["status"].as_str() == Some("cancelled")
+        || event["eventType"].as_str() == Some("workingLocation")
+    {
+        return None;
+    }
+    let google_calendar = google_calendar_id(email, &calendar.id)?;
+    let (starts_at, all_day) = read_time(&event["start"])?;
+    let (ends_at, _) = read_time(&event["end"])?;
+    let text = |key: &str| {
+        event[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    };
+    // A free/busy-only share sends times and nothing else.
+    let title = text("summary").unwrap_or_else(|| "busy".to_string());
+    let guests = read_guests(event);
+    let participation = match guests.iter().find(|g| g.is_me) {
+        None => Participation::NotInvited,
+        Some(me) => match me.answer {
+            GuestAnswer::Accepted => Participation::Accepted,
+            GuestAnswer::Tentative => Participation::Tentative,
+            GuestAnswer::Pending => Participation::Pending,
+            GuestAnswer::Declined => Participation::Declined,
+        },
+    };
+    // Your own event with only you on it is just your event.
+    let participation = match (participation, event["organizer"]["self"].as_bool()) {
+        (Participation::Accepted, Some(true)) => Participation::NotInvited,
+        (answer, _) => answer,
+    };
+    Some(CalendarEvent {
+        id: format!(
+            "{}|{}",
+            calendar_id(email, google_calendar),
+            event["id"].as_str()?
+        ),
+        invite_uid: text("iCalUID"),
+        calendar_id: calendar.id.clone(),
+        title,
+        starts_at,
+        ends_at,
+        all_day,
+        location: text("location"),
+        notes: text("description"),
+        url: read_call_link(event),
+        participation,
+        guests,
+    })
+}
+
+/// Unix seconds, and whether it's a whole day. A whole day starts at local
+/// midnight, as the Mac's calendar store gives it.
+fn read_time(time: &Value) -> Option<(i64, bool)> {
+    if let Some(at) = time["dateTime"].as_str() {
+        let parsed = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+        return Some((parsed.timestamp(), false));
+    }
+    let date = NaiveDate::parse_from_str(time["date"].as_str()?, "%Y-%m-%d").ok()?;
+    Some((calenbear_core::get_local_midnight(date, &Local), true))
+}
+
+fn read_guests(event: &Value) -> Vec<Guest> {
+    let organizer = event["organizer"]["email"].as_str();
+    event["attendees"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|a| a["resource"].as_bool() != Some(true))
+        .map(|a| {
+            let email = a["email"].as_str().map(str::to_string);
+            Guest {
+                name: a["displayName"].as_str().map(str::to_string),
+                answer: match a["responseStatus"].as_str() {
+                    Some("accepted") => GuestAnswer::Accepted,
+                    Some("tentative") => GuestAnswer::Tentative,
+                    Some("declined") => GuestAnswer::Declined,
+                    _ => GuestAnswer::Pending,
+                },
+                optional: a["optional"].as_bool() == Some(true),
+                organizer: a["organizer"].as_bool() == Some(true)
+                    || (organizer.is_some() && email.as_deref() == organizer),
+                is_me: a["self"].as_bool() == Some(true),
+                email,
+            }
+        })
+        .collect()
+}
+
+/// Meet's link, or the video link of whatever call the event has.
+fn read_call_link(event: &Value) -> Option<String> {
+    if let Some(link) = event["hangoutLink"].as_str() {
+        return Some(link.to_string());
+    }
+    event["conferenceData"]["entryPoints"]
+        .as_array()?
+        .iter()
+        .find(|p| p["entryPointType"].as_str() == Some("video"))
+        .and_then(|p| p["uri"].as_str())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ME: &str = "me@work.example";
+
+    fn calendar() -> CalendarInfo {
+        to_calendar_info(
+            ME,
+            &json!({"id": ME, "summary": ME, "backgroundColor": "#f0a530", "primary": true}),
+        )
+    }
+
+    #[test]
+    fn ids_find_their_way_back() {
+        let id = calendar_id(ME, "team#x@group.calendar.google.com");
+        assert_eq!(
+            google_calendar_id(ME, &id),
+            Some("team#x@group.calendar.google.com")
+        );
+        assert_eq!(google_calendar_id("other@x", &id), None);
+        let event = format!("{id}|abc_20261217T000000Z");
+        assert_eq!(
+            google_event_id(ME, &event),
+            Some((
+                "team#x@group.calendar.google.com".into(),
+                "abc_20261217T000000Z".into()
+            ))
+        );
+        assert!(is_from_account(ME, &event));
+        assert!(!is_from_account(ME, "some-eventkit-uuid"));
+    }
+
+    #[test]
+    fn calendars_get_their_colour_and_kind() {
+        let info = calendar();
+        assert_eq!(info.color, 0xF0A530);
+        assert_eq!(info.account, ME);
+        let holidays = to_calendar_info(
+            ME,
+            &json!({"id": "en.australian#holiday@group.v.calendar.google.com", "summary": "Holidays"}),
+        );
+        assert_eq!(holidays.kind, CalendarKind::Subscription);
+    }
+
+    #[test]
+    fn an_invite_becomes_an_event_with_guests_and_your_answer() {
+        let event = json!({
+            "id": "abc",
+            "status": "confirmed",
+            "summary": "Interview",
+            "description": "<b>Agenda</b>",
+            "location": " Room 1 ",
+            "iCalUID": "abc@google.com",
+            "start": {"dateTime": "2026-12-17T08:00:00+08:00"},
+            "end": {"dateTime": "2026-12-17T08:45:00+08:00"},
+            "hangoutLink": "https://meet.google.com/abc-defg-hij",
+            "organizer": {"email": "boss@work.example"},
+            "attendees": [
+                {"email": "boss@work.example", "organizer": true, "responseStatus": "accepted"},
+                {"email": ME, "self": true, "responseStatus": "tentative"},
+                {"email": "room@resource.calendar.google.com", "resource": true, "responseStatus": "accepted"},
+                {"email": "sam@x.example", "displayName": "Sam", "optional": true}
+            ]
+        });
+        let converted = to_calendar_event(ME, &calendar(), &event).unwrap();
+        assert_eq!(converted.id, format!("google|{ME}|{ME}|abc"));
+        assert_eq!(converted.starts_at, 1_797_465_600);
+        assert_eq!(converted.ends_at - converted.starts_at, 45 * 60);
+        assert_eq!(converted.location.as_deref(), Some("Room 1"));
+        assert_eq!(converted.invite_uid.as_deref(), Some("abc@google.com"));
+        assert_eq!(
+            converted.url.as_deref(),
+            Some("https://meet.google.com/abc-defg-hij")
+        );
+        assert_eq!(converted.participation, Participation::Tentative);
+        assert_eq!(converted.guests.len(), 3, "the room is left out");
+        assert!(converted.guests[0].organizer);
+        assert!(converted.guests[1].is_me);
+        assert!(converted.guests[2].optional);
+        assert_eq!(converted.guests[2].answer, GuestAnswer::Pending);
+    }
+
+    #[test]
+    fn your_own_event_is_not_an_invite() {
+        let event = json!({
+            "id": "own", "summary": "Gym",
+            "start": {"dateTime": "2026-12-17T08:00:00Z"}, "end": {"dateTime": "2026-12-17T09:00:00Z"},
+            "organizer": {"email": ME, "self": true},
+            "attendees": [{"email": ME, "self": true, "organizer": true, "responseStatus": "accepted"}]
+        });
+        let converted = to_calendar_event(ME, &calendar(), &event).unwrap();
+        assert_eq!(converted.participation, Participation::NotInvited);
+    }
+
+    #[test]
+    fn whole_days_cancelled_and_location_markers() {
+        let all_day = json!({"id": "d", "summary": "Holiday",
+            "start": {"date": "2026-12-25"}, "end": {"date": "2026-12-26"}});
+        let converted = to_calendar_event(ME, &calendar(), &all_day).unwrap();
+        assert!(converted.all_day);
+        let midnight = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        assert_eq!(
+            converted.starts_at,
+            calenbear_core::get_local_midnight(midnight, &Local)
+        );
+        let cancelled = json!({"id": "c", "status": "cancelled"});
+        assert!(to_calendar_event(ME, &calendar(), &cancelled).is_none());
+        let marker = json!({"id": "w", "eventType": "workingLocation", "summary": "Home",
+            "start": {"date": "2026-12-25"}, "end": {"date": "2026-12-26"}});
+        assert!(to_calendar_event(ME, &calendar(), &marker).is_none());
+        let busy = json!({"id": "b", "start": {"dateTime": "2026-12-17T08:00:00Z"},
+            "end": {"dateTime": "2026-12-17T09:00:00Z"}});
+        assert_eq!(
+            to_calendar_event(ME, &calendar(), &busy).unwrap().title,
+            "busy"
+        );
+    }
+}

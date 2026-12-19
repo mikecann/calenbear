@@ -34,6 +34,7 @@ pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEven
             Some(existing) => fold_copy_into(existing, event),
             None => merged.push(MergedEvent {
                 calendar_ids: vec![event.calendar_id.clone()],
+                copy_ids: vec![event.id.clone()],
                 participation: event.participation,
                 shown: event,
             }),
@@ -73,9 +74,11 @@ fn fold_copy_into(existing: &mut MergedEvent, mut copy: CalendarEvent) {
     if copy_is_better {
         share_guest_list(&mut copy, &existing.shown);
         existing.calendar_ids.insert(0, copy.calendar_id.clone());
+        existing.copy_ids.insert(0, copy.id.clone());
         existing.shown = copy;
     } else {
         share_guest_list(&mut existing.shown, &copy);
+        existing.copy_ids.push(copy.id.clone());
         existing.calendar_ids.push(copy.calendar_id);
     }
 }

@@ -19,6 +19,7 @@ pub fn list_demo_calendars() -> Vec<CalendarInfo> {
         account: account.into(),
         color,
         kind,
+        starts_hidden: false,
     };
     vec![
         calendar("me", "mike cann", PERSONAL, 0x5B8CFF, CalendarKind::Regular),

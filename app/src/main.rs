@@ -4,6 +4,7 @@
 
 mod access;
 mod demo;
+mod google_check;
 mod guests_view;
 mod month_load;
 mod notes_check;
@@ -28,6 +29,14 @@ actions!(calenbear, [Quit]);
 fn main() {
     if let Some(out) = std::env::var_os("CALENBEAR_NOTES_CHECK") {
         notes_check::run(std::path::Path::new(&out));
+        return;
+    }
+    if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_SIGN_IN") {
+        google_check::sign_in(std::path::Path::new(&out));
+        return;
+    }
+    if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_CHECK") {
+        google_check::check(std::path::Path::new(&out));
         return;
     }
     gpui_kit::application()

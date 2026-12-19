@@ -11,7 +11,10 @@ use calenbear_core::{
     find_note_problems, list_guests, list_html_tags, list_visible_events, notes_to_html,
     parse_notes, GuestAnswer, NoteProblems, Participation, COPY_SCHEME,
 };
-use calenbear_eventkit::{list_events, read_access_status, AccessStatus};
+use calenbear_eventkit::{read_access_status, AccessStatus};
+
+use crate::settings::Settings;
+use crate::source::Source;
 
 const DAYS_EACH_WAY: i64 = 90;
 
@@ -36,7 +39,12 @@ fn build_report() -> Result<serde_json::Value, String> {
     }
     let now = chrono::Utc::now().timestamp();
     let span = DAYS_EACH_WAY * 24 * 3600;
-    let events = list_events(now - span, now + span).map_err(|e| e.to_string())?;
+    // As the window reads them: Google accounts from Google, the rest from
+    // the Mac's calendar store.
+    let settings = Settings::load();
+    let source = Source::from_env(&settings.google_accounts);
+    source.list_calendars()?;
+    let events = source.list_events(now - span, now + span, &settings.hidden_calendar_ids)?;
     let mut total = NoteProblems::default();
     let mut with_notes = 0;
     let mut with_addresses_but_no_links = 0;

@@ -7,18 +7,39 @@ hidden. Standalone for now, written on Threadbear's GPUI (`gpui-kit =0.9.0`)
 so it can move into Threadbear later.
 
 ## Privacy (hard rule)
-- Work event titles, notes and guests never leave the Mac, and never reach an
-  agent or model. Convex's admin blocks sharing them outside the company, and
-  Calenbear exists to show them to Mike on his own Mac only.
-- So: no network code in Calenbear. Don't log event titles. Don't screenshot
-  the real app or print real events into a thread. For screenshots and checks,
-  run on made-up data: `CALENBEAR_DEMO=1` (src/demo.rs), with
+- Work event titles, notes and guests never leave the Mac except to and from
+  Google itself, and never reach an agent or model. Convex's admin blocks
+  sharing them outside the company, and Calenbear exists to show them to Mike
+  on his own Mac only.
+- So: the only network code is `google/`, and it only talks to Google's
+  sign-in and Calendar servers (Mike chose this on 19 Dec 2026, so he can
+  answer invites from Calenbear: Apple's EventKit can't). Nothing else in
+  Calenbear goes online. Don't log event titles. Don't screenshot the real
+  app or print real events into a thread. For screenshots and checks, run on
+  made-up data: `CALENBEAR_DEMO=1` (src/demo.rs), with
   `CALENBEAR_SETTINGS_DIR` pointed at a scratch folder.
+
+## Google
+- Google accounts are read from Google (`google/`), everything else (iCloud,
+  subscriptions, Birthdays) from the Mac's calendar store, with the store's
+  copies of signed-in Google accounts left out (`app/src/source.rs`).
+- Sign-in: a "Desktop app" OAuth client named Calenbear in Mike's personal
+  Google Cloud project (the one the connectors gateway uses), in
+  `~/Library/Application Support/Calenbear/google-client.json` (0600, not in
+  the repo). Refresh tokens are in the keychain ("Calenbear Google
+  sign-in"), per address.
+- Check it without seeing events: `open -n -W --env
+  CALENBEAR_GOOGLE_CHECK=/tmp/g.json /Applications/Calenbear.app` (counts per
+  account, Google next to the Mac's store). `CALENBEAR_GOOGLE_SIGN_IN=/tmp/s.json`
+  signs an account in without the window: it writes the page to open to
+  `/tmp/s.url` (open it in Mike's Chrome with BrowserBear).
 
 ## Layout
 - `core/`: plain Rust, no Apple frameworks: merging double invites
   (`merge.rs`), declines, the day layout (`layout.rs`), weeks (`week.rs`).
   Unit tested. This is the part that moves into Threadbear as it is.
+- `google/`: Google Calendar: sign-in, reading, answering invites. The only
+  network code.
 - `eventkit/`: the Mac's calendar store through `src/shim.m` (ARC Objective-C,
   plain C functions returning JSON), as Threadbear does with Apple frameworks.
 - `vendor/gpui-base/`: the kit's base crate, 0.9.0 as published plus

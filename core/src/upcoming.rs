@@ -83,6 +83,7 @@ mod tests {
                 guests: Vec::new(),
             },
             calendar_ids: vec!["c".into()],
+            copy_ids: Vec::new(),
             participation: Participation::Accepted,
         }
     }

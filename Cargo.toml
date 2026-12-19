@@ -5,10 +5,12 @@
 # core: plain Rust, no Apple frameworks (merging, declines, layout). It's
 #       the part meant to move into Threadbear later as it is.
 # eventkit: the Mac's calendar store, through a small Objective-C shim.
+# google: Google Calendar itself (sign-in, reading, replies); the only
+#         network code, and it only talks to Google.
 # app: the GPUI window.
 [workspace]
 resolver = "2"
-members = ["core", "eventkit", "app"]
+members = ["core", "eventkit", "google", "app"]
 # A copy of a published crate, built as a dependency only (below).
 exclude = ["vendor"]
 

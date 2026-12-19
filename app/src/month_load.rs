@@ -66,14 +66,19 @@ pub fn transition_month(
         (
             Some(MonthLoad::Reading {
                 generation: reading,
-                ..
+                stale,
             }),
             MonthLoadEvent::ReadFinished { generation, result },
-        ) if *reading == generation => Ok(match result {
-            Ok(events) => MonthLoad::Ready {
+        ) if *reading == generation => Ok(match (result, stale) {
+            (Ok(events), _) => MonthLoad::Ready {
                 events: Rc::new(events),
             },
-            Err(message) => MonthLoad::Failed { message },
+            // A read again that failed (Google out of reach for a moment)
+            // keeps the last one; the sidebar says what went wrong.
+            (Err(_), Some(events)) => MonthLoad::Ready {
+                events: events.clone(),
+            },
+            (Err(message), None) => MonthLoad::Failed { message },
         }),
         _ => Err(RefusedMove),
     }
@@ -89,6 +94,20 @@ impl MonthLoad {
                 ..
             } => events,
             MonthLoad::Reading { stale: None, .. } | MonthLoad::Failed { .. } => &[],
+        }
+    }
+
+    /// Changes the events held (an answer shown before Google confirms it).
+    pub fn edit_events(&mut self, mut edit: impl FnMut(&mut CalendarEvent)) {
+        if let MonthLoad::Ready { events }
+        | MonthLoad::Reading {
+            stale: Some(events),
+            ..
+        } = self
+        {
+            for event in Rc::make_mut(events) {
+                edit(event);
+            }
         }
     }
 
@@ -143,6 +162,16 @@ mod tests {
         );
         let state = transition_month(Some(&state), finished(2, Err("no".into()))).unwrap();
         assert_eq!(state.find_failure(), Some("no"));
+    }
+
+    #[test]
+    fn a_failed_read_again_keeps_the_last_read() {
+        let ready = MonthLoad::Ready {
+            events: Rc::new(Vec::new()),
+        };
+        let state = transition_month(Some(&ready), read(2)).unwrap();
+        let state = transition_month(Some(&state), finished(2, Err("offline".into()))).unwrap();
+        assert!(matches!(state, MonthLoad::Ready { .. }));
     }
 
     #[test]

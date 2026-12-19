@@ -11,6 +11,10 @@ pub struct CalendarInfo {
     /// 0xRRGGBB.
     pub color: u32,
     pub kind: CalendarKind,
+    /// Hidden until you turn it on: a Google calendar you've added but
+    /// don't show in Google either.
+    #[serde(default)]
+    pub starts_hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +108,9 @@ pub struct MergedEvent {
     pub shown: CalendarEvent,
     /// Every calendar with a copy, the shown one first.
     pub calendar_ids: Vec<String>,
+    /// Every copy's `CalendarEvent::id`, the shown one first: answering an
+    /// invite sent to two of your addresses answers both.
+    pub copy_ids: Vec<String>,
     /// Declined only when every copy is declined.
     pub participation: Participation,
 }

@@ -1,0 +1,163 @@
+//! Google sign-in and reading, checked from outside the window, as the notes
+//! check is (launch through `open` so it runs as Calenbear, with its
+//! keychain and calendar access).
+//!
+//! `CALENBEAR_GOOGLE_SIGN_IN=<file>`: starts a sign-in, writes the page to
+//! open to `<file>.url`, waits for the browser to come back, adds the
+//! account to the settings and writes `{"signed_in": "<address>"}` or
+//! `{"error": ...}` to `<file>`.
+//!
+//! `CALENBEAR_GOOGLE_CHECK=<file>`: for each signed-in account, counts its
+//! calendars and this month's and next month's events as read from Google,
+//! next to the same calendars as the Mac's store has them. Counts only,
+//! never a title (see CLAUDE.md).
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+use calenbear_core::{get_local_midnight, list_visible_events};
+use calenbear_google::GoogleAccount;
+use chrono::{Datelike, Local, Months};
+use serde_json::{json, Value};
+
+use crate::settings::Settings;
+use crate::source::{load_client, Source};
+
+pub fn sign_in(out: &Path) {
+    let report = match run_sign_in(out) {
+        Ok(email) => json!({ "signed_in": email }),
+        Err(error) => json!({ "error": error }),
+    };
+    let _ = std::fs::write(out, report.to_string());
+}
+
+fn run_sign_in(out: &Path) -> Result<String, String> {
+    let client = load_client().ok_or("no google-client.json next to the settings")?;
+    let pending = calenbear_google::start_sign_in(&client, None)?;
+    std::fs::write(out.with_extension("url"), &pending.url).map_err(|e| e.to_string())?;
+    let email = pending.finish(Duration::from_secs(600))?;
+    let mut settings = Settings::load();
+    if !settings.google_accounts.contains(&email) {
+        settings.google_accounts.push(email.clone());
+        settings.save();
+    }
+    Ok(email)
+}
+
+pub fn check(out: &Path) {
+    let _ = std::fs::write(out, build_report().to_string());
+}
+
+fn build_report() -> Value {
+    let settings = Settings::load();
+    let Some(client) = load_client() else {
+        return json!({ "error": "no google-client.json" });
+    };
+    let today = Local::now().date_naive().with_day(1).unwrap_or_default();
+    let months: Vec<(i64, i64)> = (0..2)
+        .filter_map(|n| {
+            let first = today.checked_add_months(Months::new(n))?;
+            let next = first.checked_add_months(Months::new(1))?;
+            Some((
+                get_local_midnight(first, &Local),
+                get_local_midnight(next, &Local),
+            ))
+        })
+        .collect();
+    let mac_calendars = calenbear_eventkit::list_calendars().unwrap_or_default();
+    let mut accounts = Vec::new();
+    for email in &settings.google_accounts {
+        let Some(account) = GoogleAccount::load(&client, email) else {
+            accounts.push(json!({ "account": email, "error": "not in the keychain" }));
+            continue;
+        };
+        let calendars = match account.list_calendars() {
+            Ok(calendars) => calendars,
+            Err(error) => {
+                accounts.push(json!({ "account": email, "error": error.to_string() }));
+                continue;
+            }
+        };
+        let shown: Vec<_> = calendars
+            .iter()
+            .filter(|c| !settings.hidden_calendar_ids.contains(&c.id))
+            .collect();
+        // The same calendars as the Mac's store has them, by title.
+        let mac_ids: HashSet<String> = mac_calendars
+            .iter()
+            .filter(|c| c.account.eq_ignore_ascii_case(email))
+            .filter(|c| shown.iter().any(|g| g.title == c.title))
+            .map(|c| c.id.clone())
+            .collect();
+        let mut by_month = Vec::new();
+        for &(starts_at, ends_at) in &months {
+            let mut google = 0;
+            let mut refused = 0;
+            let mut invites = 0;
+            let mut with_guests = 0;
+            for calendar in &shown {
+                match account.list_events(calendar, starts_at, ends_at) {
+                    Ok(events) => {
+                        google += events.len();
+                        invites += events
+                            .iter()
+                            .filter(|e| {
+                                e.guests.iter().any(|g| g.is_me)
+                                    && !e.guests.iter().all(|g| g.is_me)
+                            })
+                            .count();
+                        with_guests += events.iter().filter(|e| !e.guests.is_empty()).count();
+                    }
+                    Err(_) => refused += 1,
+                }
+            }
+            let mac = calenbear_eventkit::list_events(starts_at, ends_at)
+                .map(|events| {
+                    events
+                        .iter()
+                        .filter(|e| mac_ids.contains(&e.calendar_id))
+                        .count()
+                })
+                .unwrap_or(0);
+            by_month.push(json!({
+                "google_events": google,
+                "mac_events_same_calendars": mac,
+                "calendars_google_refused": refused,
+                "invites": invites,
+                "events_with_guests": with_guests,
+            }));
+        }
+        accounts.push(json!({
+            "account_domain": email.split('@').nth(1).unwrap_or(""),
+            "calendars": calendars.len(),
+            "calendars_shown": shown.len(),
+            "calendars_also_on_the_mac": mac_ids.len(),
+            "this_month_and_next": by_month,
+        }));
+    }
+    // The whole source as the window reads it: Google plus the rest of the Mac.
+    let source = Source::from_env(&settings.google_accounts);
+    let read = source.list_calendars();
+    let mut whole = BTreeMap::new();
+    if let Ok(read) = &read {
+        whole.insert("calendars", json!(read.calendars.len()));
+        whole.insert("took_over_from_the_mac", json!(read.took_over.len()));
+    }
+    if let Some(&(starts_at, ends_at)) = months.first() {
+        match source.list_events(starts_at, ends_at, &settings.hidden_calendar_ids) {
+            Ok(events) => {
+                let shown: Vec<_> = events
+                    .into_iter()
+                    .filter(|e| !settings.hidden_calendar_ids.contains(&e.calendar_id))
+                    .collect();
+                whole.insert("this_month_copies", json!(shown.len()));
+                whole.insert("this_month_shown", json!(list_visible_events(shown).len()));
+            }
+            Err(error) => {
+                whole.insert("this_month_error", json!(error));
+            }
+        }
+    }
+    json!({ "accounts": accounts, "window": whole })
+}

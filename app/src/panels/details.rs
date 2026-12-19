@@ -2,14 +2,14 @@
 
 use std::rc::Rc;
 
-use calenbear_core::{list_guests, list_note_links, parse_notes, Participation};
+use calenbear_core::{list_guests, list_note_links, parse_notes, MergedEvent, Participation};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::guests_view::render_guests;
 use crate::notes_view::{copy_without_icons, render_notes};
 use crate::panels::{panel_root, render_empty_state};
-use crate::store::CalendarStore;
+use crate::store::{AnswerChoice, Answering, CalendarStore};
 use crate::theme::{self, solid};
 use crate::ui::{find_event_link, format_when, is_web_address, name_link, TipText};
 
@@ -143,6 +143,8 @@ impl Render for DetailsPanel {
             .as_deref()
             .filter(|l| !l.trim().is_empty() && !is_web_address(l))
             .map(parse_notes);
+        let can_answer = store.can_answer(event);
+        let answering = store.answering().clone();
         let answer = match event.participation {
             Participation::Accepted => Some("Going"),
             Participation::Tentative => Some("Maybe"),
@@ -213,7 +215,15 @@ impl Render for DetailsPanel {
                     .text_color(solid(theme::MUTED))
                     .child(format_when(shown)),
             )
-            .children(answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)))
+            .map(|body| {
+                if can_answer {
+                    body.child(render_answer_buttons(event, answering, self.store.clone()))
+                } else {
+                    body.children(
+                        answer.map(|a| div().mt(px(2.)).text_color(solid(theme::MUTED)).child(a)),
+                    )
+                }
+            })
             .children(place.map(|place| {
                 div().mt(px(10.)).child(render_notes(
                     "place",
@@ -301,4 +311,87 @@ impl Render for DetailsPanel {
                 )
         }))
     }
+}
+
+/// Going, Maybe and Not going, with your answer lit, for an invite you can
+/// answer from here. A click answers straight away and tells the organizer.
+fn render_answer_buttons(
+    event: &MergedEvent,
+    answering: Answering,
+    store: Entity<CalendarStore>,
+) -> impl IntoElement {
+    let current = match event.participation {
+        Participation::Accepted => Some(AnswerChoice::Yes),
+        Participation::Tentative => Some(AnswerChoice::Maybe),
+        Participation::Declined => Some(AnswerChoice::No),
+        _ => None,
+    };
+    let sending = match &answering {
+        Answering::Sending { event_id, .. } => event.copy_ids.contains(event_id),
+        _ => false,
+    };
+    let failure = match &answering {
+        Answering::Failed { event_id, reason } if event.copy_ids.contains(event_id) => {
+            Some(reason.clone())
+        }
+        _ => None,
+    };
+    let buttons = [
+        (AnswerChoice::Yes, "Going", 0x4CC38A),
+        (AnswerChoice::Maybe, "Maybe", 0xE0A93B),
+        (AnswerChoice::No, "Not going", 0xE5675C),
+    ]
+    .map(|(choice, label, color)| {
+        let lit = current == Some(choice);
+        let store = store.clone();
+        let event = event.clone();
+        div()
+            .id(SharedString::from(format!("answer-{label}")))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .text_sm()
+            .map(|button| {
+                if lit {
+                    button
+                        .border_color(solid(color))
+                        .bg(theme::faded(color, 0x2A))
+                        .text_color(solid(color))
+                } else {
+                    button
+                        .border_color(solid(theme::LINE))
+                        .text_color(solid(theme::MUTED))
+                }
+            })
+            .when(!lit && !sending, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |store, cx| store.answer(&event, choice, cx));
+                    })
+            })
+            .child(label)
+    });
+    div()
+        .mt(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(div().flex().gap(px(6.)).children(buttons))
+        .when(sending, |row| {
+            row.child(
+                div()
+                    .text_xs()
+                    .text_color(solid(theme::FAINT))
+                    .child("Telling the organizer…"),
+            )
+        })
+        .children(failure.map(|reason| {
+            div()
+                .text_xs()
+                .text_color(solid(0xE5675C))
+                .child(format!("Couldn't answer: {reason}"))
+        }))
 }

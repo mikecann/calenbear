@@ -7,12 +7,14 @@ use crate::model::{CalendarEvent, MergedEvent, Participation};
 /// Two copies are the same occurrence when they share the invite's UID and
 /// start time (the UID alone would fold every week of a repeating meeting into
 /// one), or, when either UID is unknown, when they start and end together and
-/// have the same title. Two copies with different known UIDs are different
-/// invites, however alike. A free/busy shadow (`CalendarEvent::busy_only`)
-/// that starts and ends with a real event is that event seen through a
+/// have the same title. A copy joins a group when it's the same occurrence as
+/// any copy in it, and never when the group would then hold two different
+/// known UIDs: those are different invites, however alike, and one answer
+/// mustn't go to both. A free/busy shadow (`CalendarEvent::busy_only`) that
+/// starts and ends with a real event is that event seen through a
 /// free/busy-only share, and folds into it too, but is never what's edited or
-/// answered. Copies in the same calendar are never folded: those are two
-/// real events.
+/// answered, and doesn't change where you stand on it. Copies in the same
+/// calendar are never folded: those are two real events.
 ///
 /// The result is in start order.
 pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
@@ -24,32 +26,19 @@ pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEven
             &b.id,
         ))
     });
-    let mut merged: Vec<MergedEvent> = Vec::new();
+    let mut groups: Vec<Vec<CalendarEvent>> = Vec::new();
     for event in events {
-        let twin = merged
+        let group = groups
             .iter_mut()
             .rev()
-            .take_while(|m| m.shown.starts_at == event.starts_at)
-            .find(|m| {
-                !m.calendar_ids.contains(&event.calendar_id) && is_same_occurrence(&m.shown, &event)
-            });
-        match twin {
-            Some(existing) => fold_copy_into(existing, event),
-            None => merged.push(MergedEvent {
-                calendar_ids: vec![event.calendar_id.clone()],
-                copy_ids: vec![event.id.clone()],
-                editable_id: (event.editable && !event.busy_only).then(|| event.id.clone()),
-                answer_ids: if event.answerable && !event.busy_only {
-                    vec![event.id.clone()]
-                } else {
-                    Vec::new()
-                },
-                participation: event.participation,
-                shown: event,
-            }),
+            .take_while(|group| group[0].starts_at == event.starts_at)
+            .find(|group| can_join(group, &event));
+        match group {
+            Some(group) => group.push(event),
+            None => groups.push(vec![event]),
         }
     }
-    merged
+    groups.into_iter().filter_map(merge_group).collect()
 }
 
 /// The events to draw: merged, with the ones every copy of which you
@@ -59,6 +48,19 @@ pub fn list_visible_events(events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
         .into_iter()
         .filter(|event| event.participation != Participation::Declined)
         .collect()
+}
+
+/// Whether `event` is another copy of the occurrence `group` holds.
+fn can_join(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
+    let is_other_invite = |copy: &CalendarEvent| {
+        !copy.busy_only
+            && !event.busy_only
+            && matches!((&copy.invite_uid, &event.invite_uid), (Some(a), Some(b)) if a != b)
+    };
+    group
+        .iter()
+        .all(|copy| copy.calendar_id != event.calendar_id && !is_other_invite(copy))
+        && group.iter().any(|copy| is_same_occurrence(copy, event))
 }
 
 fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
@@ -79,26 +81,59 @@ fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
     !both_uids_known && normalize_title(&a.title) == normalize_title(&b.title)
 }
 
-fn fold_copy_into(existing: &mut MergedEvent, mut copy: CalendarEvent) {
-    existing.participation = existing.participation.max(copy.participation);
-    let copy_is_better = is_better_copy(&copy, &existing.shown);
+/// One occurrence's copies as one event.
+fn merge_group(mut copies: Vec<CalendarEvent>) -> Option<MergedEvent> {
+    // The best copy is shown (ties keep the first); the rest keep their order.
+    let mut best = 0;
+    for (index, copy) in copies.iter().enumerate().skip(1) {
+        if is_better_copy(copy, &copies[best]) {
+            best = index;
+        }
+    }
+    let mut shown = copies.remove(best);
+    copies.insert(0, shown.clone());
+    for other in &copies[1..] {
+        share_guest_list(&mut shown, other);
+    }
     // A shadow is shown at most, never changed or answered.
-    if existing.editable_id.is_none() && copy.editable && !copy.busy_only {
-        existing.editable_id = Some(copy.id.clone());
-    }
-    if copy.answerable && !copy.busy_only {
-        existing.answer_ids.push(copy.id.clone());
-    }
-    if copy_is_better {
-        share_guest_list(&mut copy, &existing.shown);
-        existing.calendar_ids.insert(0, copy.calendar_id.clone());
-        existing.copy_ids.insert(0, copy.id.clone());
-        existing.shown = copy;
-    } else {
-        share_guest_list(&mut existing.shown, &copy);
-        existing.copy_ids.push(copy.id.clone());
-        existing.calendar_ids.push(copy.calendar_id);
-    }
+    let real = || copies.iter().filter(|copy| !copy.busy_only);
+    // Your own organiser's copy first, then any other copy that's yours.
+    let organised = |copy: &CalendarEvent| copy.guests.iter().any(|g| g.is_me && g.organizer);
+    let editable: Vec<&CalendarEvent> = real().filter(|copy| copy.editable).collect();
+    let editable_id = editable
+        .iter()
+        .find(|copy| organised(copy))
+        .or(editable.first())
+        .map(|copy| copy.id.clone());
+    let answer_ids = real()
+        .filter(|copy| copy.answerable)
+        .map(|copy| copy.id.clone())
+        .collect();
+    let participation = find_participation(&copies)?;
+    Some(MergedEvent {
+        calendar_ids: copies.iter().map(|c| c.calendar_id.clone()).collect(),
+        copy_ids: copies.iter().map(|c| c.id.clone()).collect(),
+        editable_id,
+        answer_ids,
+        participation,
+        shown,
+    })
+}
+
+/// Where you stand on an occurrence: the best answer among the copies that
+/// say (invites to you, and your own event). A copy that doesn't (a
+/// free/busy shadow, a copy you're not on the guest list of) can't bring
+/// back a meeting you declined. Declined only when every copy that says is.
+fn find_participation(copies: &[CalendarEvent]) -> Option<Participation> {
+    let says = |copy: &&CalendarEvent| {
+        !copy.busy_only && (copy.participation != Participation::NotInvited || copy.editable)
+    };
+    copies
+        .iter()
+        .filter(says)
+        .map(|copy| copy.participation)
+        .max()
+        .or_else(|| copies.iter().map(|copy| copy.participation).max())
 }
 
 /// Each copy of an invite sent to two of your addresses marks only its own
@@ -237,10 +272,7 @@ mod tests {
     #[test]
     fn folds_a_busy_block_into_the_real_event() {
         let busy = with_uid(shadow("b", "convex-free-busy", 100, 200), "uid-busy");
-        let real = with_uid(
-            event("r", "gmail", "Interview - Riley", 100, 200),
-            "uid-r",
-        );
+        let real = with_uid(event("r", "gmail", "Interview - Riley", 100, 200), "uid-r");
         let merged = merge_duplicate_invites(vec![busy, real]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].shown.title, "Interview - Riley");
@@ -304,6 +336,61 @@ mod tests {
         let mut answered = merged[0].answer_ids.clone();
         answered.sort();
         assert_eq!(answered, vec!["p", "w"]);
+    }
+
+    #[test]
+    fn a_copy_without_a_uid_cant_join_two_different_invites() {
+        // The Mac's copy has no UID and matches both by title; the two
+        // Google invites mustn't end up answered together through it.
+        let mac = event("m", "a-mac", "Weekly sync", 100, 200);
+        let mut first = with_uid(event("g1", "gmail", "Weekly sync", 100, 200), "uid-1");
+        first.answerable = true;
+        let mut second = with_uid(event("g2", "work", "Weekly sync", 100, 200), "uid-2");
+        second.answerable = true;
+        let merged = merge_duplicate_invites(vec![mac, first, second]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().all(|m| m.answer_ids.len() <= 1));
+    }
+
+    #[test]
+    fn a_copy_that_isnt_an_invite_to_you_cant_undo_a_decline() {
+        let mut declined = with_uid(event("d", "gmail", "Offsite", 100, 200), "uid-o");
+        declined.participation = Participation::Declined;
+        // The same meeting seen on a shared calendar you're not listed on.
+        let not_listed = with_uid(event("n", "team", "Offsite", 100, 200), "uid-o");
+        let busy = shadow("b", "free-busy", 100, 200);
+        let merged = merge_duplicate_invites(vec![declined, not_listed, busy]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].participation, Participation::Declined);
+    }
+
+    #[test]
+    fn your_own_event_stays_however_your_other_address_answered() {
+        let mut organised = with_uid(event("o", "gmail", "Dinner", 100, 200), "uid-d");
+        organised.editable = true;
+        let mut declined = with_uid(event("d", "work", "Dinner", 100, 200), "uid-d");
+        declined.participation = Participation::Declined;
+        let merged = merge_duplicate_invites(vec![organised, declined]);
+        assert_eq!(merged[0].participation, Participation::NotInvited);
+    }
+
+    #[test]
+    fn editing_prefers_the_organisers_copy() {
+        use crate::model::{Guest, GuestAnswer};
+        let mut other = with_uid(event("a", "a-second", "Review", 100, 200), "uid-r");
+        other.editable = true;
+        let mut organiser = with_uid(event("b", "b-primary", "Review", 100, 200), "uid-r");
+        organiser.editable = true;
+        organiser.guests = vec![Guest {
+            name: None,
+            email: Some("me@x.example".into()),
+            answer: GuestAnswer::Accepted,
+            optional: false,
+            organizer: true,
+            is_me: true,
+        }];
+        let merged = merge_duplicate_invites(vec![other, organiser]);
+        assert_eq!(merged[0].editable_id.as_deref(), Some("b"));
     }
 
     #[test]

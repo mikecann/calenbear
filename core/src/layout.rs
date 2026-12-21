@@ -1,11 +1,17 @@
+use chrono::{TimeZone, Timelike};
+
+use crate::week::DaySpan;
+
 /// Where one timed event sits in a day's column.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacedEvent {
     /// Its index in the slice given to [`layout_day`].
     pub index: usize,
-    /// Minutes from the start of the day to its top, clipped to the day.
+    /// Its top as a time of day on the clock, in minutes from midnight,
+    /// clipped to the day. On a day the clocks change, that's where the
+    /// grid's hour lines put it, not how long after midnight it is.
     pub start_minute: u32,
-    /// Minutes from the start of the day to its bottom, clipped to the day.
+    /// Its bottom, as `start_minute`.
     pub end_minute: u32,
     /// Its left edge, as a fraction of the day's width.
     pub left: f32,
@@ -34,7 +40,7 @@ struct Layer {
 }
 
 /// Lays out one day's timed events, given as (start, end) in unix seconds,
-/// for a day starting at `day_starts_at`, as Google Calendar does: events
+/// on `day` in `zone`, as Google Calendar does: events
 /// starting at about the same time sit side by side, one starting well into
 /// another is drawn over it, indented. Each event also widens into columns
 /// beside it that are free for its whole time. Events outside the day are
@@ -42,15 +48,19 @@ struct Layer {
 ///
 /// `min_minutes` is the shortest an event is drawn, so a 5 minute event is
 /// still a box you can read and click; it counts towards overlaps too.
-pub fn layout_day(spans: &[(i64, i64)], day_starts_at: i64, min_minutes: u32) -> Vec<PlacedEvent> {
-    let day_ends_at = day_starts_at + MINUTES_PER_DAY * 60;
+pub fn layout_day<Tz: TimeZone>(
+    spans: &[(i64, i64)],
+    day: &DaySpan,
+    zone: &Tz,
+    min_minutes: u32,
+) -> Vec<PlacedEvent> {
     let mut placed: Vec<PlacedEvent> = spans
         .iter()
         .enumerate()
-        .filter(|(_, (start, end))| *start < day_ends_at && *end > day_starts_at)
+        .filter(|(_, (start, end))| *start < day.ends_at && *end > day.starts_at)
         .map(|(index, (start, end))| {
-            let start_minute = minutes_into_day(*start, day_starts_at);
-            let end_minute = minutes_into_day(*end, day_starts_at)
+            let start_minute = find_clock_minute(*start, day, zone);
+            let end_minute = find_clock_minute(*end, day, zone)
                 .max(start_minute + min_minutes)
                 .min(MINUTES_PER_DAY as u32);
             PlacedEvent {
@@ -137,15 +147,35 @@ pub fn layout_day(spans: &[(i64, i64)], day_starts_at: i64, min_minutes: u32) ->
     placed
 }
 
-fn minutes_into_day(at: i64, day_starts_at: i64) -> u32 {
-    ((at - day_starts_at) / 60).clamp(0, MINUTES_PER_DAY) as u32
+/// Where `at` is on `day`'s clock, in minutes from midnight: 0 before the
+/// day, the whole day after it.
+fn find_clock_minute<Tz: TimeZone>(at: i64, day: &DaySpan, zone: &Tz) -> u32 {
+    if at <= day.starts_at {
+        return 0;
+    }
+    if at >= day.ends_at {
+        return MINUTES_PER_DAY as u32;
+    }
+    zone.timestamp_opt(at, 0)
+        .earliest()
+        .map_or(0, |time| time.hour() * 60 + time.minute())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{NaiveDate, Utc};
 
     const HOUR: i64 = 3600;
+
+    /// 1 Jan 1970 in UTC, which starts at 0.
+    fn first_day() -> DaySpan {
+        crate::week::list_days(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(), 2, &Utc)[0]
+    }
+
+    fn layout_first_day(spans: &[(i64, i64)]) -> Vec<PlacedEvent> {
+        layout_day(spans, &first_day(), &Utc, 15)
+    }
 
     fn find(placed: &[PlacedEvent], index: usize) -> PlacedEvent {
         placed
@@ -164,7 +194,7 @@ mod tests {
 
     #[test]
     fn lone_events_take_the_whole_width() {
-        let placed = layout_day(&[(9 * HOUR, 10 * HOUR), (11 * HOUR, 12 * HOUR)], 0, 15);
+        let placed = layout_first_day(&[(9 * HOUR, 10 * HOUR), (11 * HOUR, 12 * HOUR)]);
         assert!(placed.iter().all(|p| p.left == 0. && p.width == 1.));
         assert_eq!(placed[0].start_minute, 540);
         assert_eq!(placed[0].end_minute, 600);
@@ -172,7 +202,7 @@ mod tests {
 
     #[test]
     fn events_starting_together_sit_side_by_side() {
-        let placed = layout_day(&[(9 * HOUR, 11 * HOUR), (9 * HOUR + 900, 12 * HOUR)], 0, 15);
+        let placed = layout_first_day(&[(9 * HOUR, 11 * HOUR), (9 * HOUR + 900, 12 * HOUR)]);
         assert_near(find(&placed, 0).left, 0.);
         assert_near(find(&placed, 0).width, 0.5);
         assert_near(find(&placed, 1).left, 0.5);
@@ -181,7 +211,7 @@ mod tests {
 
     #[test]
     fn an_event_starting_well_into_another_stacks_over_it() {
-        let placed = layout_day(&[(11 * HOUR, 13 * HOUR), (12 * HOUR, 13 * HOUR)], 0, 15);
+        let placed = layout_first_day(&[(11 * HOUR, 13 * HOUR), (12 * HOUR, 13 * HOUR)]);
         let (under, over) = (find(&placed, 0), find(&placed, 1));
         assert_near(under.width, 1.);
         assert_near(over.left, STACK_INDENT);
@@ -198,7 +228,7 @@ mod tests {
             (9 * HOUR, 10 * HOUR),
             (10 * HOUR, 11 * HOUR),
         ];
-        let placed = layout_day(&spans, 0, 15);
+        let placed = layout_first_day(&spans);
         assert!(placed.iter().all(|p| (p.width - 0.5).abs() < 0.001));
         assert_near(find(&placed, 1).left, 0.5);
         assert_near(find(&placed, 2).left, 0.5);
@@ -213,7 +243,7 @@ mod tests {
             (9 * HOUR + 1200, 12 * HOUR),
             (11 * HOUR, 12 * HOUR),
         ];
-        let placed = layout_day(&spans, 0, 15);
+        let placed = layout_first_day(&spans);
         let third = 1. / 3.;
         assert_near(find(&placed, 0).width, third);
         assert_near(find(&placed, 2).left, 2. * third);
@@ -225,7 +255,7 @@ mod tests {
     #[test]
     fn stacking_stops_indenting_past_the_limit() {
         let spans: Vec<(i64, i64)> = (0..6).map(|n| (9 * HOUR + n * HOUR, 20 * HOUR)).collect();
-        let placed = layout_day(&spans, 0, 15);
+        let placed = layout_first_day(&spans);
         assert!(placed.iter().all(|p| p.left <= MAX_STACK_INDENT + 0.001));
         assert!(placed
             .iter()
@@ -239,7 +269,7 @@ mod tests {
             (9 * HOUR, 10 * HOUR),
             (14 * HOUR, 15 * HOUR),
         ];
-        let placed = layout_day(&spans, 0, 15);
+        let placed = layout_first_day(&spans);
         assert_near(find(&placed, 2).width, 1.);
     }
 
@@ -251,9 +281,54 @@ mod tests {
             (day + 2 * HOUR, day + 2 * HOUR + 60),
             (0, HOUR),
         ];
-        let placed = layout_day(&spans, day, 15);
+        let second_day =
+            crate::week::list_days(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(), 2, &Utc)[1];
+        assert_eq!(second_day.starts_at, day);
+        let placed = layout_day(&spans, &second_day, &Utc, 15);
         assert_eq!(placed.len(), 2, "the event on the day before is left out");
         assert_eq!((placed[0].start_minute, placed[0].end_minute), (0, 60));
         assert_eq!((placed[1].start_minute, placed[1].end_minute), (120, 135));
+    }
+
+    /// Sydney's clocks go forward at 2 am on 4 Oct 2026 (a 23-hour day) and
+    /// back at 3 am on 5 Apr 2026 (a 25-hour day).
+    fn sydney_day(month: u32, day: u32) -> DaySpan {
+        let date = NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+        crate::week::list_days(date, 1, &chrono_tz::Australia::Sydney)[0]
+    }
+
+    fn sydney_at(month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+        chrono_tz::Australia::Sydney
+            .with_ymd_and_hms(2026, month, day, hour, minute, 0)
+            .earliest()
+            .unwrap()
+            .timestamp()
+    }
+
+    #[test]
+    fn after_the_clocks_go_forward_events_sit_at_their_clock_time() {
+        let day = sydney_day(10, 4);
+        assert_eq!(day.ends_at - day.starts_at, 23 * HOUR);
+        let spans = [(sydney_at(10, 4, 9, 0), sydney_at(10, 4, 10, 0))];
+        let placed = layout_day(&spans, &day, &chrono_tz::Australia::Sydney, 15);
+        assert_eq!((placed[0].start_minute, placed[0].end_minute), (540, 600));
+    }
+
+    #[test]
+    fn after_the_clocks_go_back_events_sit_at_their_clock_time() {
+        let day = sydney_day(4, 5);
+        assert_eq!(day.ends_at - day.starts_at, 25 * HOUR);
+        let zone = chrono_tz::Australia::Sydney;
+        let spans = [
+            (sydney_at(4, 5, 9, 0), sydney_at(4, 5, 10, 0)),
+            // The day's last hour, past 24 hours after midnight.
+            (sydney_at(4, 5, 23, 0), sydney_at(4, 6, 0, 0)),
+        ];
+        let placed = layout_day(&spans, &day, &zone, 15);
+        assert_eq!(placed.len(), 2, "the last hour of a 25-hour day is kept");
+        let nine = find(&placed, 0);
+        assert_eq!((nine.start_minute, nine.end_minute), (540, 600));
+        let late = find(&placed, 1);
+        assert_eq!((late.start_minute, late.end_minute), (1380, 1440));
     }
 }

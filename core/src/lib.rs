@@ -13,7 +13,8 @@ mod upcoming;
 mod week;
 
 pub use edit::{
-    format_date, format_time, parse_date, parse_time, read_when, when_to_text, EventDraft, WhenText,
+    format_date, format_time, parse_date, parse_time, read_when, when_to_text, DateProblem,
+    EventDraft, WhenText,
 };
 pub use guests::{count_guest_answers, format_guest_counts, list_guests, name_guest, GuestCounts};
 pub use layout::{layout_day, PlacedEvent};

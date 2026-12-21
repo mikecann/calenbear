@@ -1,6 +1,6 @@
 //! Changing your own events: what the edit form shows and how what's typed
 //! in it becomes times again. Dates and times are typed as people write
-//! them ("Thu 17 Dec 2026", "17/12", "8:30 am", "14:30").
+//! them ("Thu 17 Dec 2026", "17 Dec", "2026-12-17", "8:30 am", "14:30").
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone};
 
@@ -66,8 +66,10 @@ pub fn when_to_text<Tz: TimeZone>(draft: &EventDraft, zone: &Tz) -> WhenText {
     }
 }
 
-/// The start and end typed into the form, in `zone`. When only the start
-/// was changed, the end moves with it, keeping the event's length.
+/// The start and end typed into the form, in `zone`. A start or end left
+/// as it was keeps its exact time (the form shows minutes, and can't say
+/// which of a repeated hour it is). When only the start was changed, the
+/// end moves with it, keeping the event's length.
 pub fn read_when<Tz: TimeZone>(
     all_day: bool,
     was: &WhenText,
@@ -80,7 +82,18 @@ pub fn read_when<Tz: TimeZone>(
         .earliest()
         .map_or(2026, |t| t.year());
     let date = |text: &str, what: &str| {
-        parse_date(text, year).ok_or_else(|| format!("{what} \"{}\" isn't a date", text.trim()))
+        parse_date(text, year).map_err(|problem| match problem {
+            DateProblem::NotADate => format!("{what} \"{}\" isn't a date", text.trim()),
+            DateProblem::Ambiguous {
+                day_first,
+                month_first,
+            } => format!(
+                "{what} \"{}\" could be {} or {}: write the month as a word",
+                text.trim(),
+                format_date(day_first),
+                format_date(month_first)
+            ),
+        })
     };
     let time = |text: &str, what: &str| {
         parse_time(text).ok_or_else(|| format!("{what} \"{}\" isn't a time", text.trim()))
@@ -99,6 +112,9 @@ pub fn read_when<Tz: TimeZone>(
     };
     let start_moved = was.start_date != now.start_date || was.start_time != now.start_time;
     let end_kept = was.end_date == now.end_date && was.end_time == now.end_time;
+    if !start_moved && end_kept {
+        return Ok(original);
+    }
     if all_day {
         let first = date(&now.start_date, "Start")?;
         let last = if start_moved && end_kept {
@@ -116,11 +132,15 @@ pub fn read_when<Tz: TimeZone>(
             crate::get_local_midnight(after, zone),
         ));
     }
-    let starts_at = local(
-        date(&now.start_date, "Start")?,
-        time(&now.start_time, "Start")?,
-    )?;
-    let ends_at = if start_moved && end_kept {
+    let starts_at = if start_moved {
+        local(
+            date(&now.start_date, "Start")?,
+            time(&now.start_time, "Start")?,
+        )?
+    } else {
+        original.0
+    };
+    let ends_at = if end_kept {
         starts_at + (original.1 - original.0)
     } else {
         local(date(&now.end_date, "End")?, time(&now.end_time, "End")?)?
@@ -131,9 +151,22 @@ pub fn read_when<Tz: TimeZone>(
     Ok((starts_at, ends_at))
 }
 
-/// A date as typed: "Thu 17 Dec 2026", "17 Dec", "Dec 17", "17/12/2026",
-/// "17/12" or "2026-12-17". Without a year, `year`.
-pub fn parse_date(text: &str, year: i32) -> Option<NaiveDate> {
+/// Why typed text isn't one date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateProblem {
+    NotADate,
+    /// Numbers alone, readable either way round ("3/4"): rather than guess,
+    /// it's refused.
+    Ambiguous {
+        day_first: NaiveDate,
+        month_first: NaiveDate,
+    },
+}
+
+/// A date as typed: as the form shows it ("Thu 17 Dec 2026"), "17 Dec",
+/// "Dec 17", "2026-12-17", or numbers that can only be read one way
+/// ("17/12", "12/17/2026"). Without a year, `year`.
+pub fn parse_date(text: &str, year: i32) -> Result<NaiveDate, DateProblem> {
     let cleaned: String = text.trim().replace(',', " ");
     let words: Vec<&str> = cleaned
         .split_whitespace()
@@ -142,21 +175,54 @@ pub fn parse_date(text: &str, year: i32) -> Option<NaiveDate> {
         .collect();
     let text = words.join(" ");
     if let Ok(date) = NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
-        return Some(date);
+        return Ok(date);
     }
-    for format in ["%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y", "%d/%m/%Y"] {
+    for format in ["%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"] {
         if let Ok(date) = NaiveDate::parse_from_str(&text, format) {
-            return Some(date);
+            return Ok(date);
         }
     }
     let with_year = format!("{text} {year}");
     for format in ["%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"] {
         if let Ok(date) = NaiveDate::parse_from_str(&with_year, format) {
-            return Some(date);
+            return Ok(date);
         }
     }
-    let (day, month) = text.split_once('/')?;
-    NaiveDate::from_ymd_opt(year, month.trim().parse().ok()?, day.trim().parse().ok()?)
+    parse_numeric_date(&text, year)
+}
+
+/// "17/12", "12/17/2026", "3.4.26": day and month either way round, taken
+/// only when just one way is a real date (or both ways are the same day).
+fn parse_numeric_date(text: &str, year: i32) -> Result<NaiveDate, DateProblem> {
+    let parts: Vec<&str> = text.split(['/', '.', '-']).map(str::trim).collect();
+    let number = |part: &str| -> Result<u32, DateProblem> {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return Err(DateProblem::NotADate);
+        }
+        part.parse().map_err(|_| DateProblem::NotADate)
+    };
+    let (first, second, year) = match parts.as_slice() {
+        [first, second] => (number(first)?, number(second)?, year),
+        [first, second, typed_year] => {
+            let typed = i32::try_from(number(typed_year)?).map_err(|_| DateProblem::NotADate)?;
+            // "26" is 2026.
+            let year = if typed < 100 { 2000 + typed } else { typed };
+            (number(first)?, number(second)?, year)
+        }
+        _ => return Err(DateProblem::NotADate),
+    };
+    let day_first = NaiveDate::from_ymd_opt(year, second, first);
+    let month_first = NaiveDate::from_ymd_opt(year, first, second);
+    match (day_first, month_first) {
+        (Some(day_first), Some(month_first)) if day_first != month_first => {
+            Err(DateProblem::Ambiguous {
+                day_first,
+                month_first,
+            })
+        }
+        (Some(date), _) | (None, Some(date)) => Ok(date),
+        (None, None) => Err(DateProblem::NotADate),
+    }
 }
 
 fn is_weekday(word: &str) -> bool {
@@ -234,12 +300,89 @@ mod tests {
             "Thursday, 17 Dec",
             "17/12/2026",
             "17/12",
+            "12/17",
+            "12/17/26",
             "2026-12-17",
         ] {
-            assert_eq!(parse_date(text, 2026), want, "{text}");
+            assert_eq!(parse_date(text, 2026).ok(), want, "{text}");
         }
-        assert_eq!(parse_date("someday", 2026), None);
-        assert_eq!(parse_date("31/2", 2026), None);
+        // What the form shows reads back as itself.
+        let shown = format_date(NaiveDate::from_ymd_opt(2026, 3, 4).unwrap());
+        assert_eq!(
+            parse_date(&shown, 2026).ok(),
+            NaiveDate::from_ymd_opt(2026, 3, 4)
+        );
+        assert_eq!(parse_date("someday", 2026), Err(DateProblem::NotADate));
+        assert_eq!(parse_date("31/2", 2026), Err(DateProblem::NotADate));
+        assert_eq!(
+            parse_date("5/5", 2026).ok(),
+            NaiveDate::from_ymd_opt(2026, 5, 5)
+        );
+    }
+
+    #[test]
+    fn a_date_that_reads_both_ways_is_refused() {
+        assert_eq!(
+            parse_date("3/4", 2026),
+            Err(DateProblem::Ambiguous {
+                day_first: NaiveDate::from_ymd_opt(2026, 4, 3).unwrap(),
+                month_first: NaiveDate::from_ymd_opt(2026, 3, 4).unwrap(),
+            })
+        );
+        let event = draft(at(2026, 12, 17, 8, 0), at(2026, 12, 17, 8, 45), false);
+        let was = when_to_text(&event, &perth());
+        let now = WhenText {
+            start_date: "3/4".into(),
+            ..was.clone()
+        };
+        let read = read_when(
+            false,
+            &was,
+            &now,
+            (event.starts_at, event.ends_at),
+            &perth(),
+        );
+        assert_eq!(
+            read,
+            Err("Start \"3/4\" could be Fri 3 Apr 2026 or Wed 4 Mar 2026: write the month as a word".into())
+        );
+    }
+
+    #[test]
+    fn times_left_as_they_were_are_kept_exactly() {
+        // Seconds the form doesn't show.
+        let event = draft(
+            at(2026, 12, 17, 8, 0) + 30,
+            at(2026, 12, 17, 8, 45) + 30,
+            false,
+        );
+        let text = when_to_text(&event, &perth());
+        let read = read_when(
+            false,
+            &text,
+            &text,
+            (event.starts_at, event.ends_at),
+            &perth(),
+        );
+        assert_eq!(read, Ok((event.starts_at, event.ends_at)));
+        // The second 1:30 am of the night New York's clocks go back.
+        let zone = chrono_tz::America::New_York;
+        let second = zone
+            .with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
+            .latest()
+            .unwrap()
+            .timestamp();
+        let event = draft(second, second + 1800, false);
+        let text = when_to_text(&event, &zone);
+        let read = read_when(false, &text, &text, (event.starts_at, event.ends_at), &zone);
+        assert_eq!(read, Ok((event.starts_at, event.ends_at)));
+        // Changing only the end keeps the start exactly.
+        let now = WhenText {
+            end_time: "3:00 am".into(),
+            ..text.clone()
+        };
+        let read = read_when(false, &text, &now, (event.starts_at, event.ends_at), &zone);
+        assert_eq!(read.map(|(start, _)| start), Ok(event.starts_at));
     }
 
     #[test]

@@ -375,7 +375,7 @@ impl WeekPanel {
             .iter()
             .map(|e| (e.shown.starts_at, e.shown.ends_at))
             .collect();
-        let placed = layout_day(&spans, day.starts_at, MIN_EVENT_MINUTES);
+        let placed = layout_day(&spans, day, &Local, MIN_EVENT_MINUTES);
         let hour_lines = (1..24).map(|hour| {
             div()
                 .absolute()

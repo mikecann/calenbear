@@ -3,7 +3,7 @@
 //! back to a one-off server on 127.0.0.1 with a code, which is swapped for
 //! tokens (with PKCE, so a code caught by another app on the Mac is no use).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ const AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const SCOPES: &str = "https://www.googleapis.com/auth/calendar.readonly \
                       https://www.googleapis.com/auth/calendar.events";
 /// The most of a request's first line read: Google's answer is far shorter.
-const MAX_REQUEST_LINE_BYTES: u64 = 8 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 /// How long one connection gets to send its request line.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -74,17 +74,33 @@ pub fn start_sign_in(client: &ClientFile, hint: Option<&str>) -> Result<PendingS
 impl PendingSignIn {
     /// Waits up to `wait` for the browser to come back, swaps the code for
     /// tokens, keeps the refresh token in the keychain, and returns the
-    /// account's address. Stops waiting, with an error, once `cancelled`
-    /// is set.
+    /// account's address; the browser is told how it went once it has.
+    /// Stops, with an error and nothing saved, once `cancelled` is set
+    /// (unless the keychain is already being written).
     pub fn finish(self, wait: Duration, cancelled: &AtomicBool) -> Result<String, String> {
-        let code = self.wait_for_code(wait, cancelled)?;
-        let tokens = api::exchange_code(&self.client, &code, &self.redirect, &self.verifier)
+        let (code, mut browser) = self.wait_for_code(wait, cancelled)?;
+        let outcome = self.save_tokens(&code, cancelled);
+        let page = match &outcome {
+            Ok(_) => "Signed in. You can close this tab and go back to Calenbear.",
+            Err(_) => "The sign-in didn't work. Go back to Calenbear to try again.",
+        };
+        reply(&mut browser, 200, page);
+        outcome
+    }
+
+    /// Swaps `code` for tokens and keeps the refresh token, unless the
+    /// sign-in is cancelled first.
+    fn save_tokens(&self, code: &str, cancelled: &AtomicBool) -> Result<String, String> {
+        let tokens = api::exchange_code(&self.client, code, &self.redirect, &self.verifier)
             .map_err(|e| e.to_string())?;
         let refresh_token = tokens
             .refresh_token
             .ok_or("Google didn't send a refresh token")?;
         let email = api::read_primary_calendar_id(&tokens.access_token)
             .map_err(|e: GoogleError| e.to_string())?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
         tokens::save_sign_in(
             &email,
             &tokens::SavedSignIn {
@@ -96,42 +112,46 @@ impl PendingSignIn {
     }
 
     /// Serves the one-off server until a request with this sign-in's state
-    /// comes: anything else (the browser asking for an icon, a connection
-    /// that never sends, another page aiming a request at the port) is
-    /// answered or dropped, and the wait goes on.
-    fn wait_for_code(&self, wait: Duration, cancelled: &AtomicBool) -> Result<String, String> {
+    /// comes, and returns its code with the browser's connection, to answer
+    /// once the code is used. Anything else (the browser asking for an
+    /// icon, a connection that never sends, another page aiming a request
+    /// at the port) is answered or dropped, and the wait goes on.
+    fn wait_for_code(
+        &self,
+        wait: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<(String, TcpStream), String> {
         let deadline = Instant::now() + wait;
         self.listener
             .set_nonblocking(true)
             .map_err(|e| e.to_string())?;
         loop {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err("the sign-in was cancelled".into());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err("the sign-in wasn't finished in time".into());
-            }
+            check_still_wanted(deadline, cancelled)?;
             match self.listener.accept() {
                 Ok((stream, _)) => {
-                    let timeout = REQUEST_TIMEOUT.min(deadline - now);
-                    if let Some(answer) = self.serve(stream, timeout) {
+                    let gives_up_at = deadline.min(Instant::now() + REQUEST_TIMEOUT);
+                    if let Some(answer) = self.serve(stream, gives_up_at, cancelled) {
                         return answer;
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(POLL_EVERY);
                 }
                 // A connection that failed as it was taken: wait for another.
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => std::thread::sleep(POLL_EVERY),
             }
         }
     }
 
-    /// One connection: `None` to keep waiting, else the code or why there
-    /// isn't one.
-    fn serve(&self, mut stream: TcpStream, timeout: Duration) -> Option<Result<String, String>> {
-        let line = read_request_line(&stream, timeout)?;
+    /// One connection: `None` to keep waiting, else the code (and the
+    /// connection, unanswered) or why there isn't one.
+    fn serve(
+        &self,
+        mut stream: TcpStream,
+        gives_up_at: Instant,
+        cancelled: &AtomicBool,
+    ) -> Option<Result<(String, TcpStream), String>> {
+        let line = read_request_line(&stream, gives_up_at, cancelled)?;
         let (status, page, answer) = match judge_request(&line, &self.state) {
             Request::Other => (404, "", None),
             Request::WrongState => (
@@ -139,11 +159,7 @@ impl PendingSignIn {
                 "This isn't the sign-in Calenbear is waiting for.",
                 None,
             ),
-            Request::Code(code) => (
-                200,
-                "Signed in. You can close this tab and go back to Calenbear.",
-                Some(Ok(code)),
-            ),
+            Request::Code(code) => return Some(Ok((code, stream))),
             Request::Refused(reason) => (
                 200,
                 "The sign-in didn't work. Go back to Calenbear to try again.",
@@ -155,16 +171,55 @@ impl PendingSignIn {
     }
 }
 
+const CANCELLED: &str = "the sign-in was cancelled";
+/// How often the wait looks for a connection, or for more of a request,
+/// and whether it's been cancelled.
+const POLL_EVERY: Duration = Duration::from_millis(100);
+
+fn check_still_wanted(deadline: Instant, cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(CANCELLED.into());
+    }
+    if Instant::now() >= deadline {
+        return Err("the sign-in wasn't finished in time".into());
+    }
+    Ok(())
+}
+
 /// The request's first line ("GET /?code=... HTTP/1.1"), at most
-/// `MAX_REQUEST_LINE_BYTES`, or `None` for a connection that sends nothing
-/// readable in `timeout`.
-fn read_request_line(stream: &TcpStream, timeout: Duration) -> Option<String> {
+/// `MAX_REQUEST_LINE_BYTES`, or `None` for a connection that doesn't send
+/// one, readable, by `gives_up_at` (however slowly it trickles in), or once
+/// the sign-in is cancelled.
+fn read_request_line(
+    mut stream: &TcpStream,
+    gives_up_at: Instant,
+    cancelled: &AtomicBool,
+) -> Option<String> {
     stream.set_nonblocking(false).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_read_timeout(Some(POLL_EVERY)).ok()?;
     let mut line = Vec::new();
-    BufReader::new(stream.take(MAX_REQUEST_LINE_BYTES))
-        .read_until(b'\n', &mut line)
-        .ok()?;
+    let mut buffer = [0u8; 1024];
+    while !line.contains(&b'\n') && line.len() < MAX_REQUEST_LINE_BYTES {
+        check_still_wanted(gives_up_at, cancelled).ok()?;
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => line.extend_from_slice(&buffer[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return None,
+        }
+    }
+    let end = line
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(line.len(), |at| at + 1)
+        .min(MAX_REQUEST_LINE_BYTES);
+    line.truncate(end);
     String::from_utf8(line).ok()
 }
 
@@ -288,9 +343,42 @@ mod tests {
             send(long.as_bytes());
             send(format!("GET /?code=good&state={state} HTTP/1.1\r\n\r\n").as_bytes())
         });
-        let code = pending.wait_for_code(Duration::from_secs(20), &cancelled);
-        assert_eq!(code, Ok("good".into()));
+        let (code, mut browser) = pending
+            .wait_for_code(Duration::from_secs(20), &cancelled)
+            .unwrap();
+        assert_eq!(code, "good");
+        // The browser hears nothing until the code's been used.
+        reply(&mut browser, 200, "done");
+        drop(browser);
         assert!(sender.join().unwrap().starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn a_connection_trickling_its_request_cant_outlast_the_wait() {
+        let client = ClientFile {
+            label: None,
+            client_id: "id".into(),
+            client_secret: "secret".into(),
+        };
+        let pending = start_sign_in(&client, None).unwrap();
+        let address = pending.listener.local_addr().unwrap();
+        let _trickler = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            for _ in 0..100 {
+                if stream.write_all(b"G").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let waited = pending.wait_for_code(Duration::from_millis(800), &AtomicBool::new(false));
+        assert!(waited.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

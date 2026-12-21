@@ -52,7 +52,7 @@ fn is_someone_elses_calendar(email: &str, google_calendar: &str) -> bool {
 /// whoever owns the calendar the copy was read from, which on a colleague's
 /// calendar shared with you is them, so it only counts on your own
 /// calendar; anywhere, your address is you.
-fn is_you(email: &str, own_calendar: bool, entry: &Value) -> bool {
+pub(crate) fn is_you(email: &str, own_calendar: bool, entry: &Value) -> bool {
     entry["email"]
         .as_str()
         .is_some_and(|address| address.eq_ignore_ascii_case(email))
@@ -156,10 +156,22 @@ pub(crate) fn to_calendar_event(
         url: read_call_link(event),
         participation,
         guests,
-        editable: calendar.writable && organizer_is_you && is_ordinary(event),
+        editable: calendar.writable && is_yours_to_edit(email, google_calendar, event),
         busy_only,
         answerable,
     })
+}
+
+/// Whether the copy of `event` on `google_calendar` is yours to change, as
+/// far as the event says (the calendar must also be one you can write to):
+/// you organised it, it's on a calendar of yours (your primary, or a
+/// secondary one) rather than a colleague's, and it's an ordinary event.
+/// Your own meeting's copy on a colleague's calendar isn't: changing it
+/// there would change it as them.
+pub(crate) fn is_yours_to_edit(email: &str, google_calendar: &str, event: &Value) -> bool {
+    !is_someone_elses_calendar(email, google_calendar)
+        && is_organizer_you(email, google_calendar, event)
+        && is_ordinary(event)
 }
 
 /// Whether you organised the event: it's your address, or it was organised
@@ -521,6 +533,22 @@ mod tests {
         let converted = to_calendar_event(ME, &calendar(), &your_copy).unwrap();
         assert_eq!(converted.participation, Participation::Pending);
         assert!(converted.answerable);
+    }
+
+    #[test]
+    fn your_meeting_on_a_colleagues_calendar_is_edited_from_your_own() {
+        const BOSS: &str = "boss@work.example";
+        let theirs = to_calendar_info(ME, &json!({"id": BOSS, "accessRole": "writer"}));
+        let when = json!({"dateTime": "2026-12-17T08:00:00+08:00"});
+        let yours = json!({"id": "m", "summary": "Review", "start": when, "end": when,
+        "organizer": {"email": ME},
+        "attendees": [
+            {"email": ME, "organizer": true, "responseStatus": "accepted"},
+            {"email": BOSS, "self": true, "responseStatus": "accepted"}
+        ]});
+        assert!(!to_calendar_event(ME, &theirs, &yours).unwrap().editable);
+        let mine = to_calendar_info(ME, &json!({"id": ME, "accessRole": "owner"}));
+        assert!(to_calendar_event(ME, &mine, &yours).unwrap().editable);
     }
 
     #[test]

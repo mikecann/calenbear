@@ -19,9 +19,11 @@ pub struct EditableEvent {
     /// Google's version of it when read: saving fails if it has changed
     /// since, rather than undoing someone else's change.
     etag: String,
-    /// The zone it was made in, kept so a repeating event's times don't
-    /// drift when one occurrence is moved.
-    time_zone: Option<String>,
+    /// The zones its start and end were made in (a flight's can differ),
+    /// kept so a repeating event's times don't drift when one occurrence is
+    /// moved.
+    start_time_zone: Option<String>,
+    end_time_zone: Option<String>,
 }
 
 impl EditableEvent {
@@ -59,7 +61,8 @@ pub(crate) fn to_editable(event: &Value, email: &str) -> Option<EditableEvent> {
         },
         has_guests,
         etag: text("etag"),
-        time_zone: event["start"]["timeZone"].as_str().map(str::to_string),
+        start_time_zone: event["start"]["timeZone"].as_str().map(str::to_string),
+        end_time_zone: event["end"]["timeZone"].as_str().map(str::to_string),
     })
 }
 
@@ -81,20 +84,24 @@ pub(crate) fn to_changes<Tz: TimeZone>(
     if now.notes.trim_end() != old.notes.trim_end() {
         changes.insert("description".into(), json!(now.notes.trim_end()));
     }
-    if now.starts_at != old.starts_at || now.ends_at != old.ends_at {
-        let time = |unix: i64| -> Option<Value> {
-            if old.all_day {
-                let date = zone.timestamp_opt(unix, 0).earliest()?.date_naive();
-                return Some(json!({ "date": date.format("%Y-%m-%d").to_string() }));
-            }
-            let mut time = json!({ "dateTime": rfc3339(unix).ok()? });
-            if let Some(zone) = &was.time_zone {
-                time["timeZone"] = json!(zone);
-            }
-            Some(time)
-        };
-        changes.insert("start".into(), time(now.starts_at)?);
-        changes.insert("end".into(), time(now.ends_at)?);
+    // Each end on its own, in its own zone: a flight's start and end
+    // zones differ, and moving one mustn't put the other in its zone.
+    let time = |unix: i64, time_zone: &Option<String>| -> Option<Value> {
+        if old.all_day {
+            let date = zone.timestamp_opt(unix, 0).earliest()?.date_naive();
+            return Some(json!({ "date": date.format("%Y-%m-%d").to_string() }));
+        }
+        let mut time = json!({ "dateTime": rfc3339(unix).ok()? });
+        if let Some(zone) = time_zone {
+            time["timeZone"] = json!(zone);
+        }
+        Some(time)
+    };
+    if now.starts_at != old.starts_at {
+        changes.insert("start".into(), time(now.starts_at, &was.start_time_zone)?);
+    }
+    if now.ends_at != old.ends_at {
+        changes.insert("end".into(), time(now.ends_at, &was.end_time_zone)?);
     }
     (!changes.is_empty()).then_some(Value::Object(changes))
 }
@@ -161,6 +168,24 @@ mod tests {
                 "summary": "Squash with Sam",
                 "start": {"dateTime": "2026-12-17T08:30:00Z", "timeZone": "Australia/Perth"},
                 "end": {"dateTime": "2026-12-17T09:30:00Z", "timeZone": "Australia/Perth"},
+            }))
+        );
+    }
+
+    #[test]
+    fn only_the_end_moved_keeps_the_start_and_its_own_zone() {
+        let mut flight = event();
+        flight["end"] =
+            json!({"dateTime": "2026-12-17T20:00:00+11:00", "timeZone": "Australia/Sydney"});
+        let was = to_editable(&flight, ME).unwrap();
+        let now = EventDraft {
+            ends_at: was.draft.ends_at + 1800,
+            ..was.draft.clone()
+        };
+        assert_eq!(
+            to_changes(&was, &now, &perth()),
+            Some(json!({
+                "end": {"dateTime": "2026-12-17T09:30:00Z", "timeZone": "Australia/Sydney"},
             }))
         );
     }

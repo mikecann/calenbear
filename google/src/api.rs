@@ -31,6 +31,9 @@ pub enum GoogleError {
     /// The event changed in Google after it was read, so a change made to
     /// what was read would undo someone else's.
     ChangedSince,
+    /// It isn't yours to change (any more): someone else organises it, or
+    /// it's on a colleague's calendar.
+    NotYours,
     /// The answer wasn't what Google documents.
     BadAnswer(String),
 }
@@ -47,6 +50,7 @@ impl std::fmt::Display for GoogleError {
             GoogleError::ChangedSince => {
                 write!(f, "it changed in Google since you opened it: open it again")
             }
+            GoogleError::NotYours => write!(f, "it isn't yours to change"),
             GoogleError::BadAnswer(e) => write!(f, "couldn't read Google's answer: {e}"),
         }
     }
@@ -362,7 +366,8 @@ impl Session {
         let url = event_url(calendar_id, event_id);
         self.with_token(|token| {
             let event = get(&self.agent, token, &url, &[])?;
-            let Some(body) = build_answer(&event, email, answer) else {
+            let own_calendar = crate::convert::is_primary_calendar(email, calendar_id);
+            let Some(body) = build_answer(&event, email, own_calendar, answer) else {
                 return Ok(false);
             };
             let etag = event["etag"].as_str().unwrap_or("");
@@ -410,18 +415,23 @@ impl Session {
     }
 }
 
-/// The PATCH body that sets `email`'s answer on `event` (as Google sent it),
-/// or `None` when `email` isn't a guest, or is the organizer. The whole
+/// The PATCH body that sets your answer on `event` (as Google sent it, read
+/// by `email`, from your own calendar when `own_calendar`), or `None` when
+/// you aren't a guest, or are the organizer. Your entry is found as the
+/// window found it: your address, or Google's `self` on your own calendar
+/// (an invite to a Workspace alias). The whole
 /// guest list goes back with only that answer changed; when Google left the
 /// list out (too long to send), just your entry goes, marked as such, so
 /// Google doesn't take it as the whole list.
-pub(crate) fn build_answer(event: &Value, email: &str, answer: Answer) -> Option<Value> {
+pub(crate) fn build_answer(
+    event: &Value,
+    email: &str,
+    own_calendar: bool,
+    answer: Answer,
+) -> Option<Value> {
     let mut attendees = event["attendees"].as_array().cloned().unwrap_or_default();
     let me = attendees.iter_mut().find(|a| {
-        a["email"]
-            .as_str()
-            .is_some_and(|address| address.eq_ignore_ascii_case(email))
-            && a["organizer"].as_bool() != Some(true)
+        crate::convert::is_you(email, own_calendar, a) && a["organizer"].as_bool() != Some(true)
     })?;
     me["responseStatus"] = Value::from(answer.as_google());
     if event["attendeesOmitted"].as_bool() == Some(true) {
@@ -459,7 +469,7 @@ mod tests {
             {"email": "Me@Work.example", "responseStatus": "needsAction"},
             {"email": "sam@x.example", "self": true, "responseStatus": "needsAction"}
         ]});
-        let body = build_answer(&event, ME, Answer::Yes).unwrap();
+        let body = build_answer(&event, ME, false, Answer::Yes).unwrap();
         let answers: Vec<&str> = body["attendees"]
             .as_array()
             .unwrap()
@@ -471,11 +481,22 @@ mod tests {
     }
 
     #[test]
+    fn an_invite_to_your_alias_is_answered_on_your_own_calendar() {
+        let event = json!({"attendees": [
+            {"email": "boss@work.example", "organizer": true, "responseStatus": "accepted"},
+            {"email": "alias@work.example", "self": true, "responseStatus": "needsAction"}
+        ]});
+        let body = build_answer(&event, ME, true, Answer::Maybe).unwrap();
+        assert_eq!(body["attendees"][1]["responseStatus"], "tentative");
+        assert_eq!(build_answer(&event, ME, false, Answer::Maybe), None);
+    }
+
+    #[test]
     fn a_long_guest_list_sends_your_entry_marked_as_partial() {
         let event = json!({"attendeesOmitted": true, "attendees": [
             {"email": ME, "self": true, "responseStatus": "needsAction"}
         ]});
-        let body = build_answer(&event, ME, Answer::No).unwrap();
+        let body = build_answer(&event, ME, true, Answer::No).unwrap();
         assert_eq!(
             body,
             json!({"attendees": [{"email": ME, "self": true, "responseStatus": "declined"}],
@@ -489,11 +510,11 @@ mod tests {
         let theirs = json!({"attendees": [
             {"email": "boss@work.example", "self": true, "responseStatus": "needsAction"}
         ]});
-        assert_eq!(build_answer(&theirs, ME, Answer::Yes), None);
+        assert_eq!(build_answer(&theirs, ME, false, Answer::Yes), None);
         let yours = json!({"attendees": [
             {"email": ME, "self": true, "organizer": true, "responseStatus": "accepted"}
         ]});
-        assert_eq!(build_answer(&yours, ME, Answer::No), None);
+        assert_eq!(build_answer(&yours, ME, true, Answer::No), None);
     }
 
     #[test]

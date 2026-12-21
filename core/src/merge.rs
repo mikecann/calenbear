@@ -36,7 +36,11 @@ pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEven
             None => groups.push(vec![event]),
         }
     }
-    for shadow in shadows {
+    // Those with a UID first, so where one without goes can't depend on
+    // which were placed before it.
+    let (named, unnamed): (Vec<_>, Vec<_>) =
+        shadows.into_iter().partition(|s| s.invite_uid.is_some());
+    for shadow in named.into_iter().chain(unnamed) {
         match find_shadow_group(&groups, &shadow) {
             Some(index) => groups[index].push(shadow),
             None => groups.push(vec![shadow]),
@@ -80,11 +84,13 @@ fn can_hold(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
 }
 
 /// The group (of `groups`, real copies grouped) a shadow belongs in. One
-/// with a UID goes with the real copy that has its UID; one without goes
-/// with a real copy that starts and ends with it (the latest such group,
-/// if several). Failing that, with other shadows at its times, or alone.
+/// with a UID goes with the copies with its UID: a real one's group, else
+/// other shadows'. One without goes with a real copy that starts and ends
+/// with it, else with other shadows at its times. Of several groups that
+/// could take it, the one whose first copy id is smallest, so the order
+/// calendars sort in can't decide it.
 fn find_shadow_group(groups: &[Vec<CalendarEvent>], shadow: &CalendarEvent) -> Option<usize> {
-    let is_real_match = |copy: &CalendarEvent| match &shadow.invite_uid {
+    let is_match = |copy: &CalendarEvent| match &shadow.invite_uid {
         Some(uid) => {
             copy.invite_uid.as_ref() == Some(uid)
                 && copy.starts_at == shadow.starts_at
@@ -92,24 +98,17 @@ fn find_shadow_group(groups: &[Vec<CalendarEvent>], shadow: &CalendarEvent) -> O
         }
         None => is_same_occurrence(copy, shadow),
     };
-    let has_real = |group: &Vec<CalendarEvent>| group.iter().any(|copy| !copy.busy_only);
-    groups
-        .iter()
-        .rposition(|group| {
-            has_real(group)
-                && can_hold(group, shadow)
-                && group
-                    .iter()
-                    .filter(|copy| !copy.busy_only)
-                    .any(is_real_match)
-        })
-        .or_else(|| {
-            groups.iter().rposition(|group| {
-                !has_real(group)
-                    && can_hold(group, shadow)
-                    && group.iter().any(|copy| is_same_occurrence(copy, shadow))
-            })
-        })
+    let find_best = |real: bool| {
+        groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.iter().any(|copy| !copy.busy_only) == real)
+            .filter(|(_, group)| can_hold(group, shadow))
+            .filter(|(_, group)| group.iter().filter(|c| c.busy_only != real).any(is_match))
+            .min_by_key(|(_, group)| group.iter().map(|copy| copy.id.as_str()).min())
+            .map(|(index, _)| index)
+    };
+    find_best(true).or_else(|| find_best(false))
 }
 
 fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
@@ -682,6 +681,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shadows_without_a_real_copy_group_the_same_whatever_the_order() {
+        for [a, b, c] in list_calendar_orders(["a", "b", "c"]) {
+            let merged = merge_duplicate_invites(vec![
+                with_uid(shadow("s1", &a, 100, 200), "uid-1"),
+                shadow("s3", &b, 100, 300),
+                with_uid(shadow("s2", &c, 100, 300), "uid-1"),
+            ]);
+            assert_eq!(
+                list_groups(&merged),
+                vec![vec!["s1", "s2", "s3"]],
+                "{a} {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shadow_without_a_uid_picks_its_meeting_whatever_the_order() {
+        for [a, z, m] in list_calendar_orders(["a", "z", "m"]) {
+            let mut accepted = with_uid(event("ia", &a, "Lunch", 100, 200), "uid-a");
+            accepted.participation = Participation::Accepted;
+            let mut declined = with_uid(event("ib", &z, "Review", 100, 200), "uid-b");
+            declined.participation = Participation::Declined;
+            let merged = merge_duplicate_invites(vec![
+                accepted,
+                declined,
+                shadow("sm", &m, 100, 200),
+                with_uid(shadow("sb", &m, 100, 200), "uid-b"),
+            ]);
+            assert_eq!(
+                list_groups(&merged),
+                vec![vec!["ia", "sm"], vec!["ib", "sb"]],
+                "{a} {z} {m}"
+            );
+        }
+    }
+
     const MEET: &str = "https://meet.google.com/abc-defg-hij";
 
     #[test]
@@ -736,6 +772,20 @@ mod tests {
             assert_eq!(shown.url, None, "{google} {icloud}");
             assert_eq!(find_shown_link(shown).as_deref(), Some(MEET));
         }
+    }
+
+    #[test]
+    fn a_download_link_in_the_notes_doesnt_stop_a_call_link_being_borrowed() {
+        let mut google = with_uid(event("g", "google", "Sync", 100, 200), "uid-s");
+        google.from_google = true;
+        google.notes = Some("Install Zoom: https://zoom.us/download".into());
+        let mut exchange = with_uid(event("x", "0-exchange", "Sync", 100, 200), "uid-s");
+        exchange.url = Some("https://zoom.us/j/123456789".into());
+        let merged = merge_duplicate_invites(vec![exchange, google]);
+        assert_eq!(
+            find_shown_link(&merged[0].shown).as_deref(),
+            Some("https://zoom.us/j/123456789")
+        );
     }
 
     #[test]

@@ -743,6 +743,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "serde",
+ "url",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! Bits every panel uses: buttons, tips, the date header, measuring a
 //! panel, and wording times and links.
 
-use calenbear_core::CalendarEvent;
+use calenbear_core::{find_call_service, find_link_host, CalendarEvent, CallService};
 use chrono::{Local, TimeZone, Timelike};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -121,69 +121,12 @@ impl Render for TipText {
     }
 }
 
-pub fn is_web_address(text: &str) -> bool {
-    let text = text.trim();
-    (text.starts_with("https://") || text.starts_with("http://"))
-        && !text.contains(char::is_whitespace)
-}
-
-/// The event's link to open: its own URL or location if it's a web address,
-/// or else the first video call link in its notes (Google Meet invites,
-/// some Zoom ones).
-pub fn find_event_link<'a>(
-    event: &CalendarEvent,
-    note_links: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
-    [&event.url, &event.location]
-        .into_iter()
-        .flatten()
-        .find(|text| is_web_address(text))
-        .cloned()
-        .or_else(|| {
-            note_links
-                .into_iter()
-                .find(|link| is_call_link(link))
-                .map(str::to_string)
-        })
-}
-
-/// The link's host as a URL parser reads it (so `https://evil.example?zoom.us`
-/// is evil.example), without "www.". The text itself if it isn't a URL.
-pub fn find_link_host(url: &str) -> String {
-    match url::Url::parse(url.trim()) {
-        Ok(parsed) => parsed
-            .host_str()
-            .unwrap_or_default()
-            .trim_start_matches("www.")
-            .to_string(),
-        Err(_) => url.to_string(),
-    }
-}
-
-/// Whether `host` is `domain` or one of its subdomains.
-fn is_on_domain(host: &str, domain: &str) -> bool {
-    host.eq_ignore_ascii_case(domain) || host.to_ascii_lowercase().ends_with(&format!(".{domain}"))
-}
-
-/// Whether a link is a video call, for the Join button in Upcoming.
-pub fn is_call_link(url: &str) -> bool {
-    let host = find_link_host(url);
-    is_on_domain(&host, "zoom.us")
-        || host.eq_ignore_ascii_case("meet.google.com")
-        || is_on_domain(&host, "teams.microsoft.com")
-        || is_on_domain(&host, "whereby.com")
-}
-
 pub fn name_link(url: &str) -> String {
-    let host = find_link_host(url);
-    if is_on_domain(&host, "zoom.us") {
-        "Join Zoom meeting".into()
-    } else if host.eq_ignore_ascii_case("meet.google.com") {
-        "Join Google Meet".into()
-    } else if is_on_domain(&host, "teams.microsoft.com") {
-        "Join Teams meeting".into()
-    } else {
-        format!("Open {host}")
+    match find_call_service(url) {
+        Some(CallService::Zoom) => "Join Zoom meeting".into(),
+        Some(CallService::GoogleMeet) => "Join Google Meet".into(),
+        Some(CallService::Teams) => "Join Teams meeting".into(),
+        Some(CallService::Whereby) | None => format!("Open {}", find_link_host(url)),
     }
 }
 
@@ -247,7 +190,7 @@ pub fn format_wait(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_wait, is_call_link, name_link};
+    use super::{format_wait, name_link};
 
     #[test]
     fn waits_read_naturally() {
@@ -266,9 +209,6 @@ mod tests {
         );
         assert_eq!(name_link("https://meet.google.com/abc"), "Join Google Meet");
         assert_eq!(name_link("https://www.example.com/x"), "Open example.com");
-        assert!(is_call_link("https://meet.google.com/abc"));
-        assert!(is_call_link("https://us02web.zoom.us/j/1?pwd=x"));
-        assert!(!is_call_link("https://example.com/"));
     }
 
     #[test]
@@ -280,7 +220,6 @@ mod tests {
             "https://zoom.us@evil.example/j/1",
             "https://notzoom.us/j/1",
         ] {
-            assert!(!is_call_link(link), "{link}");
             assert_ne!(name_link(link), "Join Zoom meeting", "{link}");
         }
         assert_eq!(

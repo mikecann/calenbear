@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use calenbear_core::{list_guests, list_note_links, parse_notes, MergedEvent, Participation};
+use calenbear_core::{
+    find_event_link, is_web_address, list_guests, list_note_links, parse_notes, MergedEvent,
+    Participation,
+};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,7 +17,7 @@ use crate::notes_view::{copy_without_icons, render_notes};
 use crate::panels::{panel_root, render_empty_state};
 use crate::store::{AnswerChoice, AnswerState, Answering, CalendarStore};
 use crate::theme::{self, solid};
-use crate::ui::{find_event_link, format_when, is_web_address, name_link, TipText};
+use crate::ui::{format_when, name_link, TipText};
 
 /// Notes longer than this are cut: a pasted document shouldn't stall a frame.
 const MAX_NOTES_CHARS: usize = 4000;

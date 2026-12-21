@@ -4,6 +4,7 @@
 mod edit;
 mod guests;
 mod layout;
+mod links;
 mod merge;
 mod model;
 mod month;
@@ -18,6 +19,10 @@ pub use edit::{
 };
 pub use guests::{count_guest_answers, format_guest_counts, list_guests, name_guest, GuestCounts};
 pub use layout::{layout_day, PlacedEvent};
+pub use links::{
+    find_call_service, find_event_link, find_link_host, find_shown_link, is_call_link,
+    is_web_address, CallService,
+};
 pub use merge::{list_visible_events, merge_duplicate_invites};
 pub use model::{
     AccountKind, CalendarEvent, CalendarInfo, CalendarKind, Guest, GuestAnswer, MergedEvent,

@@ -1,3 +1,4 @@
+use crate::links::{find_shown_link, is_call_link};
 use crate::model::{CalendarEvent, MergedEvent, Participation};
 
 /// Folds copies of the same occurrence held by different calendars into one
@@ -7,31 +8,24 @@ use crate::model::{CalendarEvent, MergedEvent, Participation};
 /// Two copies are the same occurrence when they share the invite's UID and
 /// start time (the UID alone would fold every week of a repeating meeting into
 /// one), or, when either UID is unknown, when they start and end together and
-/// have the same title. A group holds at most one real meeting: a real copy
-/// joins only when it's the same occurrence as a real copy already in it,
-/// and never when the group would then hold two different known UIDs (those
-/// are different invites, however alike, and one answer mustn't go to
-/// both). A free/busy shadow (`CalendarEvent::busy_only`) that starts and
-/// ends with a real event is that event seen through a free/busy-only
-/// share, and folds into it unless both UIDs are known and differ, but it
-/// never links two real copies: its times say nothing about which meeting
-/// it is. It's never what's edited or answered, and doesn't change where
-/// you stand. The copy shown takes any place, notes or link it lacks from
-/// the others. Copies in the same calendar are never folded: those are two
-/// real events.
+/// have the same title. Real copies are grouped first: a copy joins a group
+/// when it's the same occurrence as a copy in it, and never when the group
+/// would then hold two different known UIDs (those are different invites,
+/// however alike, and one answer mustn't go to both). Free/busy shadows
+/// (`CalendarEvent::busy_only`) come after, so the order calendars are read
+/// in can't decide what they join (`find_shadow_group`), and a shadow never
+/// links two meetings: its times say nothing about which meeting it is. A
+/// shadow is never what's edited or answered, and doesn't change where you
+/// stand. The copy shown takes what it lacks from the others
+/// (`fill_missing_details`). Copies in the same calendar are never folded:
+/// those are two real events.
 ///
 /// The result is in start order.
 pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
-    events.sort_by(|a, b| {
-        (a.starts_at, a.ends_at, &a.calendar_id, &a.id).cmp(&(
-            b.starts_at,
-            b.ends_at,
-            &b.calendar_id,
-            &b.id,
-        ))
-    });
+    events.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    let (shadows, real): (Vec<_>, Vec<_>) = events.into_iter().partition(|e| e.busy_only);
     let mut groups: Vec<Vec<CalendarEvent>> = Vec::new();
-    for event in events {
+    for event in real {
         let group = groups
             .iter_mut()
             .rev()
@@ -42,7 +36,23 @@ pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEven
             None => groups.push(vec![event]),
         }
     }
+    for shadow in shadows {
+        match find_shadow_group(&groups, &shadow) {
+            Some(index) => groups[index].push(shadow),
+            None => groups.push(vec![shadow]),
+        }
+    }
+    groups.sort_by(|a, b| sort_key(&a[0]).cmp(&sort_key(&b[0])));
     groups.into_iter().filter_map(merge_group).collect()
+}
+
+fn sort_key(event: &CalendarEvent) -> (i64, i64, &str, &str) {
+    (
+        event.starts_at,
+        event.ends_at,
+        &event.calendar_id,
+        &event.id,
+    )
 }
 
 /// The events to draw: merged, with the ones every copy of which you
@@ -54,31 +64,52 @@ pub fn list_visible_events(events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
         .collect()
 }
 
-/// Whether `event` is another copy of the occurrence `group` holds. A
-/// shadow joins a group it lines up with; a real copy only matches the
-/// group's real copies (or, when it has none yet, its shadows), so a
-/// shadow can't bridge two meetings that happen to share its times. A
-/// shadow with a UID only ever matches copies with that UID: lining up
-/// says nothing about a copy with none.
+/// Whether the real copy `event` is another copy of the occurrence `group`
+/// (of real copies) holds.
 fn can_join(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
-    // Shadows too: a "Busy" with its own UID is some other event.
-    let is_other_invite = |copy: &CalendarEvent| matches!((&copy.invite_uid, &event.invite_uid), (Some(a), Some(b)) if a != b);
-    if group
+    can_hold(group, event) && group.iter().any(|copy| is_same_occurrence(copy, event))
+}
+
+/// Whether `group` has room for `event`: no copy from its calendar, and
+/// no copy of a different known invite.
+fn can_hold(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
+    group.iter().all(|copy| {
+        copy.calendar_id != event.calendar_id
+            && !matches!((&copy.invite_uid, &event.invite_uid), (Some(a), Some(b)) if a != b)
+    })
+}
+
+/// The group (of `groups`, real copies grouped) a shadow belongs in. One
+/// with a UID goes with the real copy that has its UID; one without goes
+/// with a real copy that starts and ends with it (the latest such group,
+/// if several). Failing that, with other shadows at its times, or alone.
+fn find_shadow_group(groups: &[Vec<CalendarEvent>], shadow: &CalendarEvent) -> Option<usize> {
+    let is_real_match = |copy: &CalendarEvent| match &shadow.invite_uid {
+        Some(uid) => {
+            copy.invite_uid.as_ref() == Some(uid)
+                && copy.starts_at == shadow.starts_at
+                && copy.all_day == shadow.all_day
+        }
+        None => is_same_occurrence(copy, shadow),
+    };
+    let has_real = |group: &Vec<CalendarEvent>| group.iter().any(|copy| !copy.busy_only);
+    groups
         .iter()
-        .any(|copy| copy.calendar_id == event.calendar_id || is_other_invite(copy))
-    {
-        return false;
-    }
-    let has_real = group.iter().any(|copy| !copy.busy_only);
-    group
-        .iter()
-        .filter(|copy| event.busy_only || !has_real || !copy.busy_only)
-        .filter(|copy| {
-            let is_named_shadow = |c: &CalendarEvent| c.busy_only && c.invite_uid.is_some();
-            !(is_named_shadow(copy) || is_named_shadow(event))
-                || copy.invite_uid == event.invite_uid
+        .rposition(|group| {
+            has_real(group)
+                && can_hold(group, shadow)
+                && group
+                    .iter()
+                    .filter(|copy| !copy.busy_only)
+                    .any(is_real_match)
         })
-        .any(|copy| is_same_occurrence(copy, event))
+        .or_else(|| {
+            groups.iter().rposition(|group| {
+                !has_real(group)
+                    && can_hold(group, shadow)
+                    && group.iter().any(|copy| is_same_occurrence(copy, shadow))
+            })
+        })
 }
 
 fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
@@ -180,31 +211,57 @@ fn share_guest_list(shown: &mut CalendarEvent, other: &CalendarEvent) {
     }
 }
 
-/// The shown copy's empty place, notes and link, each from the best other
+/// The shown copy's empty notes, place and link, each from the best other
 /// copy that has it: Google's copy of an invite can be bare where the
-/// Mac's Exchange or iCloud copy of it isn't. What it has stays. A link
-/// is only borrowed when the shown copy has no web address of its own in
-/// its place or notes either: the link opened ahead of those, and a
-/// borrowed agenda page mustn't take the place of its call link.
+/// Mac's Exchange or iCloud copy of it isn't. What it has stays. A field
+/// is only borrowed when the link the event opens (`find_shown_link`)
+/// stays the same, or it had none, or it had no call link and gets one:
+/// a borrowed agenda page mustn't take the place of a call link. Fields
+/// are borrowed in the order that link looks at them backwards (notes,
+/// then place, then link), each judged by what's been borrowed so far.
 fn fill_missing_details(shown: &mut CalendarEvent, others: &[CalendarEvent]) {
     let mut others: Vec<&CalendarEvent> = others.iter().collect();
     others.sort_by_key(|copy| std::cmp::Reverse(rank_copy(copy)));
     let is_empty = |field: &Option<String>| field.as_deref().is_none_or(|t| t.trim().is_empty());
-    let has_own_link = [&shown.location, &shown.notes]
-        .into_iter()
-        .flatten()
-        .any(|text| text.contains("http://") || text.contains("https://"));
-    for other in others {
-        if is_empty(&shown.url) && !is_empty(&other.url) && !has_own_link {
-            shown.url.clone_from(&other.url);
-        }
-        for (mine, theirs) in [
-            (&mut shown.location, &other.location),
-            (&mut shown.notes, &other.notes),
-        ] {
-            if is_empty(mine) && !is_empty(theirs) {
-                mine.clone_from(theirs);
+    let is_call = |link: &Option<String>| link.as_deref().is_some_and(is_call_link);
+    for detail in [Detail::Notes, Detail::Place, Detail::Link] {
+        for other in &others {
+            if !is_empty(detail.field_of(shown)) || is_empty(&detail.read(other)) {
+                continue;
             }
+            let before = find_shown_link(shown);
+            let mut tried = shown.clone();
+            detail.field_of(&mut tried).clone_from(&detail.read(other));
+            let after = find_shown_link(&tried);
+            if after == before || before.is_none() || (!is_call(&before) && is_call(&after)) {
+                *shown = tried;
+            }
+        }
+    }
+}
+
+/// A detail a copy can lend another.
+#[derive(Clone, Copy)]
+enum Detail {
+    Notes,
+    Place,
+    Link,
+}
+
+impl Detail {
+    fn read(self, event: &CalendarEvent) -> Option<String> {
+        match self {
+            Detail::Notes => event.notes.clone(),
+            Detail::Place => event.location.clone(),
+            Detail::Link => event.url.clone(),
+        }
+    }
+
+    fn field_of(self, event: &mut CalendarEvent) -> &mut Option<String> {
+        match self {
+            Detail::Notes => &mut event.notes,
+            Detail::Place => &mut event.location,
+            Detail::Link => &mut event.url,
         }
     }
 }
@@ -445,23 +502,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shadow_never_joins_two_meetings_together() {
-        // Sorted by calendar: the shadow first, then a UID-less event of
-        // yours, then an invite, all at its times.
-        let busy = shadow("b", "a-free-busy", 100, 200);
-        let dentist = event("d", "b-mac", "Dentist", 100, 200);
-        let mut standup = with_uid(event("s", "c-gmail", "Standup", 100, 200), "uid-s");
-        standup.answerable = true;
-        let merged = merge_duplicate_invites(vec![busy, dentist, standup]);
-        assert_eq!(merged.len(), 2);
-        let standup = merged.iter().find(|m| m.shown.id == "s").unwrap();
-        assert_eq!(standup.copy_ids, vec!["s"]);
-        let dentist = merged.iter().find(|m| m.shown.id == "d").unwrap();
-        assert_eq!(dentist.copy_ids, vec!["d", "b"]);
-        assert!(dentist.answer_ids.is_empty());
-    }
-
-    #[test]
     fn editability_alone_cant_undo_a_decline() {
         // A colleague's event on a team calendar you can change, and your
         // own declined invite to the same meeting.
@@ -520,39 +560,195 @@ mod tests {
         assert_eq!(shown.url.as_deref(), Some("https://zoom.example/1"));
     }
 
+    /// Every order of `names` as calendar ids: each named calendar gets a
+    /// prefix ("0-", "1-", ...) by its place in one ordering.
+    fn list_calendar_orders<const N: usize>(names: [&str; N]) -> Vec<[String; N]> {
+        fn list_orders(n: usize) -> Vec<Vec<usize>> {
+            if n == 0 {
+                return vec![Vec::new()];
+            }
+            let mut orders = Vec::new();
+            for shorter in list_orders(n - 1) {
+                for at in 0..=shorter.len() {
+                    let mut order = shorter.clone();
+                    order.insert(at, n - 1);
+                    orders.push(order);
+                }
+            }
+            orders
+        }
+        list_orders(N)
+            .into_iter()
+            .map(|order| std::array::from_fn(|i| format!("{}-{}", order[i], names[i])))
+            .collect()
+    }
+
+    /// The copy ids of each group, sorted, for comparing.
+    fn list_groups(merged: &[MergedEvent]) -> Vec<Vec<String>> {
+        let mut groups: Vec<Vec<String>> = merged
+            .iter()
+            .map(|m| {
+                let mut ids = m.copy_ids.clone();
+                ids.sort();
+                ids
+            })
+            .collect();
+        groups.sort();
+        groups
+    }
+
     #[test]
-    fn a_busy_block_with_a_uid_doesnt_hold_a_copy_without_one() {
-        // Either way round, the two "Review" copies end up together and
-        // the busy block with its own UID on its own.
-        for (shadow_calendar, mac_calendar) in [("a-ro", "b-mac"), ("b-ro", "a-mac")] {
-            let busy = with_uid(shadow("b", shadow_calendar, 100, 200), "uid-busy");
-            let mac = event("m", mac_calendar, "Review", 100, 200);
-            let google = with_uid(event("g", "c-google", "Review", 100, 200), "uid-review");
-            let merged = merge_duplicate_invites(vec![busy, mac, google]);
-            assert_eq!(merged.len(), 2, "{shadow_calendar}");
-            let review = merged.iter().find(|m| m.shown.title == "Review").unwrap();
-            let mut ids = review.copy_ids.clone();
-            ids.sort();
-            assert_eq!(ids, vec!["g", "m"], "{shadow_calendar}");
+    fn a_shadow_with_the_invites_uid_joins_it_whatever_the_order() {
+        for [mac, busy, google] in list_calendar_orders(["mac", "busy", "google"]) {
+            let merged = merge_duplicate_invites(vec![
+                event("m", &mac, "Review", 100, 200),
+                with_uid(shadow("b", &busy, 100, 200), "uid-review"),
+                with_uid(event("g", &google, "Review", 100, 200), "uid-review"),
+            ]);
+            assert_eq!(
+                list_groups(&merged),
+                vec![vec!["b", "g", "m"]],
+                "{mac} {busy}"
+            );
         }
     }
+
+    #[test]
+    fn shadows_with_and_without_a_uid_both_join_the_invite() {
+        for [plain, named, google] in list_calendar_orders(["plain", "named", "google"]) {
+            let merged = merge_duplicate_invites(vec![
+                shadow("p", &plain, 100, 200),
+                with_uid(shadow("n", &named, 100, 200), "uid-review"),
+                with_uid(event("g", &google, "Review", 100, 200), "uid-review"),
+            ]);
+            assert_eq!(
+                list_groups(&merged),
+                vec![vec!["g", "n", "p"]],
+                "{plain} {named}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_busy_block_with_its_own_uid_stays_apart_whatever_the_order() {
+        for [busy, mac, google] in list_calendar_orders(["busy", "mac", "google"]) {
+            let merged = merge_duplicate_invites(vec![
+                with_uid(shadow("b", &busy, 100, 200), "uid-busy"),
+                event("m", &mac, "Review", 100, 200),
+                with_uid(event("g", &google, "Review", 100, 200), "uid-review"),
+            ]);
+            assert_eq!(
+                list_groups(&merged),
+                vec![vec!["b".to_string()], vec!["g".into(), "m".into()]],
+                "{busy} {mac}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shadow_never_joins_two_meetings_together() {
+        for [busy, mac, google] in list_calendar_orders(["busy", "mac", "google"]) {
+            let mut standup = with_uid(event("s", &google, "Standup", 100, 200), "uid-s");
+            standup.answerable = true;
+            let merged = merge_duplicate_invites(vec![
+                shadow("b", &busy, 100, 200),
+                event("d", &mac, "Dentist", 100, 200),
+                standup,
+            ]);
+            assert_eq!(merged.len(), 2, "{busy} {mac}");
+            assert!(
+                merged.iter().all(
+                    |m| !(m.copy_ids.contains(&"d".into()) && m.copy_ids.contains(&"s".into()))
+                ),
+                "{busy} {mac}"
+            );
+            let dentist = merged.iter().find(|m| m.shown.id == "d").unwrap();
+            assert!(dentist.answer_ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_decline_hides_the_invite_with_its_mac_copy_and_shadow() {
+        for [google, mac, busy] in list_calendar_orders(["google", "mac", "busy"]) {
+            let mut declined = with_uid(event("g", &google, "Review", 100, 200), "uid-review");
+            declined.participation = Participation::Declined;
+            let events = vec![
+                declined,
+                event("m", &mac, "Review", 100, 200),
+                with_uid(shadow("b", &busy, 100, 200), "uid-review"),
+            ];
+            assert_eq!(merge_duplicate_invites(events.clone()).len(), 1);
+            assert!(list_visible_events(events).is_empty(), "{google} {mac}");
+        }
+    }
+
+    const MEET: &str = "https://meet.google.com/abc-defg-hij";
 
     #[test]
     fn a_borrowed_link_never_displaces_a_call_link_in_the_notes() {
         let mut google = with_uid(event("g", "google", "Sync", 100, 200), "uid-s");
         google.from_google = true;
-        google.notes = Some("Join: https://meet.google.com/abc-defg-hij".into());
+        // As Google writes it: the address entity-encoded in the link.
+        google.notes = Some(
+            "<p><a href=\"https&#58;//meet.google.com/abc-defg-hij\">Join the call</a></p>".into(),
+        );
         let mut exchange = with_uid(event("x", "0-exchange", "Sync", 100, 200), "uid-s");
         exchange.url = Some("https://example.com/agenda".into());
         let merged = merge_duplicate_invites(vec![exchange.clone(), google.clone()]);
         assert_eq!(merged[0].shown.id, "g");
         assert_eq!(merged[0].shown.url, None);
+        assert_eq!(find_shown_link(&merged[0].shown).as_deref(), Some(MEET));
         // With no link of its own, it borrows one.
         google.notes = Some("Bring numbers".into());
         let merged = merge_duplicate_invites(vec![exchange, google]);
         assert_eq!(
             merged[0].shown.url.as_deref(),
             Some("https://example.com/agenda")
+        );
+    }
+
+    #[test]
+    fn a_borrowed_web_address_place_never_displaces_a_call_link() {
+        let mut google = with_uid(event("g", "google", "Sync", 100, 200), "uid-s");
+        google.from_google = true;
+        google.notes = Some(format!("Join: {MEET}"));
+        let mut exchange = with_uid(event("x", "0-exchange", "Sync", 100, 200), "uid-s");
+        exchange.location = Some("https://example.com/room".into());
+        let merged = merge_duplicate_invites(vec![exchange, google]);
+        assert_eq!(merged[0].shown.location, None);
+        assert_eq!(find_shown_link(&merged[0].shown).as_deref(), Some(MEET));
+    }
+
+    #[test]
+    fn what_was_borrowed_counts_when_judging_the_next_borrow() {
+        // A bare Google copy; one other copy has the call in its notes,
+        // another an agenda page as its link.
+        for [google, icloud, exchange] in list_calendar_orders(["google", "icloud", "exchange"]) {
+            let mut bare = with_uid(event("g", &google, "Sync", 100, 200), "uid-s");
+            bare.from_google = true;
+            let mut with_call = with_uid(event("i", &icloud, "Sync", 100, 200), "uid-s");
+            with_call.notes = Some(format!("Join: {MEET}"));
+            let mut with_agenda = with_uid(event("x", &exchange, "Sync", 100, 200), "uid-s");
+            with_agenda.url = Some("https://example.com/agenda".into());
+            let merged = merge_duplicate_invites(vec![bare, with_call, with_agenda]);
+            let shown = &merged[0].shown;
+            assert_eq!(shown.id, "g");
+            assert_eq!(shown.url, None, "{google} {icloud}");
+            assert_eq!(find_shown_link(shown).as_deref(), Some(MEET));
+        }
+    }
+
+    #[test]
+    fn a_place_mentioning_a_web_address_doesnt_stop_a_call_link_being_borrowed() {
+        let mut google = with_uid(event("g", "google", "Sync", 100, 200), "uid-s");
+        google.from_google = true;
+        google.location = Some("Room 1 (https:// pending)".into());
+        let mut exchange = with_uid(event("x", "0-exchange", "Sync", 100, 200), "uid-s");
+        exchange.url = Some("https://us02web.zoom.us/j/1".into());
+        let merged = merge_duplicate_invites(vec![exchange, google]);
+        assert_eq!(
+            merged[0].shown.url.as_deref(),
+            Some("https://us02web.zoom.us/j/1")
         );
     }
 

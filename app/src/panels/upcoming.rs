@@ -2,7 +2,8 @@
 //! until each thing and a Join button for calls.
 
 use calenbear_core::{
-    list_days, list_note_links, list_upcoming, parse_notes, DaySpan, MergedEvent,
+    find_event_link, is_call_link, is_web_address, list_days, list_note_links, list_upcoming,
+    parse_notes, DaySpan, MergedEvent,
 };
 use chrono::{Local, NaiveDate, TimeZone};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,10 +12,7 @@ use gpui_kit::*;
 use crate::panels::{panel_root, render_empty_state, PanelActions};
 use crate::store::CalendarStore;
 use crate::theme::{self, faded, solid};
-use crate::ui::{
-    find_event_link, format_clock, format_clock_with_half, format_wait, is_call_link,
-    is_web_address,
-};
+use crate::ui::{format_clock, format_clock_with_half, format_wait};
 
 const DAYS_AHEAD: u64 = 14;
 

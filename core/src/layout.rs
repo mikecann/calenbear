@@ -60,7 +60,14 @@ pub fn layout_day<Tz: TimeZone>(
         .filter(|(_, (start, end))| *start < day.ends_at && *end > day.starts_at)
         .map(|(index, (start, end))| {
             let start_minute = find_clock_minute(*start, day, zone);
-            let end_minute = find_clock_minute(*end, day, zone)
+            let mut end_minute = find_clock_minute(*end, day, zone);
+            // Across the hour the clocks go back, the clock can end before
+            // it started: then it's drawn as long as it lasts.
+            if end_minute <= start_minute {
+                let lasts = (end.min(&day.ends_at) - start.max(&day.starts_at)) / 60;
+                end_minute = start_minute.saturating_add(u32::try_from(lasts).unwrap_or(0));
+            }
+            let end_minute = end_minute
                 .max(start_minute + min_minutes)
                 .min(MINUTES_PER_DAY as u32);
             PlacedEvent {
@@ -330,5 +337,19 @@ mod tests {
         assert_eq!((nine.start_minute, nine.end_minute), (540, 600));
         let late = find(&placed, 1);
         assert_eq!((late.start_minute, late.end_minute), (1380, 1440));
+    }
+
+    #[test]
+    fn a_meeting_across_the_repeated_hour_is_drawn_as_long_as_it_lasts() {
+        let day = sydney_day(4, 5);
+        let zone = chrono_tz::Australia::Sydney;
+        // From the first 2:50 to the second 2:10: 20 minutes.
+        let starts = zone
+            .with_ymd_and_hms(2026, 4, 5, 2, 50, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let placed = layout_day(&[(starts, starts + 20 * 60)], &day, &zone, 15);
+        assert_eq!((placed[0].start_minute, placed[0].end_minute), (170, 190));
     }
 }

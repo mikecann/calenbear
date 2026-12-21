@@ -174,8 +174,12 @@ pub fn parse_date(text: &str, year: i32) -> Result<NaiveDate, DateProblem> {
         .skip_while(|w| w.len() >= 3 && is_weekday(w))
         .collect();
     let text = words.join(" ");
-    if let Ok(date) = NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
-        return Ok(date);
+    // ISO only with the whole year: chrono's %Y takes "03-04-26" as year 3.
+    let has_full_year = text.split('-').next().is_some_and(|year| year.len() == 4);
+    if has_full_year {
+        if let Ok(date) = NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
+            return Ok(date);
+        }
     }
     for format in ["%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y"] {
         if let Ok(date) = NaiveDate::parse_from_str(&text, format) {
@@ -313,6 +317,15 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 3, 4)
         );
         assert_eq!(parse_date("someday", 2026), Err(DateProblem::NotADate));
+        // Not year 3: numbers that read two ways are refused.
+        assert!(matches!(
+            parse_date("03-04-26", 2026),
+            Err(DateProblem::Ambiguous { .. })
+        ));
+        assert_eq!(
+            parse_date("17-12-26", 2026).ok(),
+            NaiveDate::from_ymd_opt(2026, 12, 17)
+        );
         assert_eq!(parse_date("31/2", 2026), Err(DateProblem::NotADate));
         assert_eq!(
             parse_date("5/5", 2026).ok(),

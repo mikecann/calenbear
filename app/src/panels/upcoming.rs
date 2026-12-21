@@ -63,8 +63,9 @@ impl Render for UpcomingPanel {
         let (Some(first), Some(last)) = (days.first().copied(), days.last().copied()) else {
             return panel_root(&self.focus, "upcoming-panel");
         };
-        // The dates move on at midnight.
-        if self.wanted_from != Some(today) {
+        // The dates move on at midnight; and closed and opened again, it
+        // shows them again.
+        if self.wanted_from != Some(today) || !self.store.read(cx).is_viewing(cx.entity_id()) {
             self.wanted_from = Some(today);
             let viewer = cx.entity_id();
             self.store.update(cx, |store, cx| {

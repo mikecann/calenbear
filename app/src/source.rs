@@ -58,7 +58,12 @@ enum ProblemScope {
     /// The keychain had no sign-in for it.
     SignIn,
     CalendarList,
-    Calendar(String),
+    /// One calendar's events for the month starting at `month_starts_at`:
+    /// another month reading fine says nothing about this one.
+    Calendar {
+        id: String,
+        month_starts_at: i64,
+    },
 }
 
 /// How answering an invite's copies went: each is answered on its own, so
@@ -274,6 +279,23 @@ impl MacSource {
         self.note_problem(email, scope, problem);
     }
 
+    /// Forgets problems with months no panel shows any more (each month's
+    /// start), which won't be read again to clear them.
+    pub fn forget_problems_for_months_except(&self, month_starts: &BTreeSet<i64>) {
+        let Ok(mut problems) = self.problems.lock() else {
+            return;
+        };
+        for scopes in problems.values_mut() {
+            scopes.retain(|scope, _| match scope {
+                ProblemScope::Calendar {
+                    month_starts_at, ..
+                } => month_starts.contains(month_starts_at),
+                ProblemScope::SignIn | ProblemScope::CalendarList => true,
+            });
+        }
+        problems.retain(|_, scopes| !scopes.is_empty());
+    }
+
     /// Forgets problems with calendars no longer read (hidden, or gone), so
     /// they don't stay up with nothing to clear them.
     fn forget_problems_outside(&self, read: &[(Arc<GoogleAccount>, CalendarInfo)]) {
@@ -282,7 +304,7 @@ impl MacSource {
         };
         for scopes in problems.values_mut() {
             scopes.retain(|scope, _| match scope {
-                ProblemScope::Calendar(id) => read.iter().any(|(_, c)| c.id == *id),
+                ProblemScope::Calendar { id, .. } => read.iter().any(|(_, c)| c.id == *id),
                 ProblemScope::SignIn | ProblemScope::CalendarList => true,
             });
         }
@@ -401,10 +423,16 @@ impl MacSource {
         });
         let mut unread_calendar_ids = BTreeSet::new();
         for ((account, calendar), result) in jobs.iter().zip(read) {
+            let month = chrono::DateTime::from_timestamp(starts_at, 0)
+                .map(|at| at.with_timezone(&chrono::Local).format("%B").to_string())
+                .unwrap_or_default();
             self.note_result(
                 &account.email,
-                ProblemScope::Calendar(calendar.id.clone()),
-                Some(&calendar.title),
+                ProblemScope::Calendar {
+                    id: calendar.id.clone(),
+                    month_starts_at: starts_at,
+                },
+                Some(&format!("{} ({month})", calendar.title)),
                 &result,
             );
             match result {
@@ -503,51 +531,26 @@ fn run_bounded<J: Sync, R: Send>(
     done.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Which of the Mac store's accounts (by its name for them) is which Google
-/// account. Only a CalDAV account other than iCloud can be one (the Mac adds
-/// Google accounts over CalDAV; iCloud is CalDAV too, and macOS names it
-/// "iCloud"). The Mac may name a Google account "Google" rather than its
-/// address, so an account is matched by its calendars: the one whose
-/// calendar titles are mostly that Google account's, or failing titles,
-/// one named after the address.
+/// Which of the Mac store's accounts (by its name for them) is which
+/// signed-in Google account: a CalDAV account (as the Mac adds Google ones)
+/// named after the address. Nothing weaker counts: an account taken for
+/// Google wrongly is hidden whole, while one missed only shows its events
+/// twice, and the merge folds most of those. So a Google account the Mac
+/// calls "Google" is left showing, as are Fastmail, Nextcloud and iCloud
+/// with calendars named like Google's.
 pub fn find_google_groups(
     mac: &[CalendarInfo],
     google: &BTreeMap<String, Vec<CalendarInfo>>,
 ) -> BTreeMap<String, String> {
-    let mut labels: BTreeMap<&str, Vec<&CalendarInfo>> = BTreeMap::new();
-    for calendar in mac.iter().filter(|c| could_be_google(c)) {
-        labels
-            .entry(calendar.account.as_str())
-            .or_default()
-            .push(calendar);
-    }
-    let mut found = BTreeMap::new();
-    for (email, calendars) in google {
-        let titles: HashSet<&str> = calendars.iter().map(|c| c.title.as_str()).collect();
-        let best = labels
-            .iter()
-            .filter(|(label, _)| !found.contains_key(**label))
-            .map(|(label, group)| {
-                let matched = group
-                    .iter()
-                    .filter(|c| titles.contains(c.title.as_str()))
-                    .count();
-                let named = label.eq_ignore_ascii_case(email);
-                (label, matched, group.len(), named)
-            })
-            .filter(|(_, matched, size, named)| *named || *matched * 2 > *size)
-            .max_by_key(|(_, matched, _, named)| (*named, *matched));
-        if let Some((label, ..)) = best {
-            found.insert(label.to_string(), email.clone());
-        }
-    }
-    found
-}
-
-/// Whether one of the Mac's calendars could be in a Google account there.
-fn could_be_google(calendar: &CalendarInfo) -> bool {
-    calendar.account_kind == Some(AccountKind::CalDav)
-        && !calendar.account.eq_ignore_ascii_case("iCloud")
+    mac.iter()
+        .filter(|calendar| calendar.account_kind == Some(AccountKind::CalDav))
+        .filter_map(|calendar| {
+            let email = google
+                .keys()
+                .find(|email| calendar.account.eq_ignore_ascii_case(email))?;
+            Some((calendar.account.clone(), email.clone()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -569,28 +572,29 @@ mod tests {
     }
 
     #[test]
-    fn a_google_account_the_mac_calls_google_is_found_by_its_calendars() {
+    fn an_account_is_only_taken_for_google_when_named_after_its_address() {
+        // A Google account the Mac calls "Google", and others whose
+        // calendars are named like Google's: all left showing.
+        let mut fastmail = calendar("x", "Calendar", "Fastmail");
+        fastmail.account_kind = Some(AccountKind::CalDav);
         let mac = [
             calendar("a", "mike cann", "Google"),
             calendar("b", "Family", "Google"),
-            calendar("c", "Holidays", "Google"),
             calendar("d", "Family", "iCloud"),
-            calendar("e", "Home", "iCloud"),
-            calendar("f", "Calendar", "me@work.example"),
+            fastmail,
+            calendar("f", "Calendar", "Me@Home.example"),
         ];
         let google = BTreeMap::from([(
             "me@home.example".to_string(),
             vec![
                 calendar("g1", "mike cann", "me@home.example"),
                 calendar("g2", "Family", "me@home.example"),
-                calendar("g3", "Holidays", "me@home.example"),
-                calendar("g4", "Someone else", "me@home.example"),
+                calendar("g3", "Calendar", "me@home.example"),
             ],
         )]);
-        let groups = find_google_groups(&mac, &google);
         assert_eq!(
-            groups,
-            BTreeMap::from([("Google".to_string(), "me@home.example".to_string())])
+            find_google_groups(&mac, &google),
+            BTreeMap::from([("Me@Home.example".to_string(), "me@home.example".to_string())])
         );
     }
 
@@ -667,8 +671,16 @@ mod tests {
         let source = MacSource::default();
         let failed: Result<(), GoogleError> = Err(GoogleError::Network("offline".into()));
         let worked: Result<(), GoogleError> = Ok(());
-        let team = ProblemScope::Calendar("team".into());
-        let other = ProblemScope::Calendar("other".into());
+        let scope = |id: &str, month_starts_at: i64| ProblemScope::Calendar {
+            id: id.into(),
+            month_starts_at,
+        };
+        let team = scope("team", 1);
+        let other = scope("other", 1);
+        // The same calendar reading fine for another month clears nothing.
+        source.note_result("me@x", team.clone(), Some("Team"), &failed);
+        source.note_result("me@x", scope("team", 2), Some("Team"), &worked);
+        assert_eq!(source.problems().len(), 1);
         source.note_result("me@x", team.clone(), Some("Team"), &failed);
         source.note_result("me@x", other, Some("Other"), &worked);
         assert_eq!(
@@ -678,12 +690,7 @@ mod tests {
         source.note_result("me@x", team, Some("Team"), &worked);
         assert!(source.problems().is_empty());
         // A lapsed sign-in comes first.
-        source.note_result(
-            "me@x",
-            ProblemScope::Calendar("a".into()),
-            Some("A"),
-            &failed,
-        );
+        source.note_result("me@x", scope("a", 1), Some("A"), &failed);
         source.note_result(
             "me@x",
             ProblemScope::CalendarList,
@@ -691,5 +698,20 @@ mod tests {
             &Err::<(), _>(GoogleError::SignedOut),
         );
         assert!(source.problems()[0].1.signed_out);
+    }
+
+    #[test]
+    fn problems_with_months_no_longer_shown_are_forgotten() {
+        let source = MacSource::default();
+        let failed: Result<(), GoogleError> = Err(GoogleError::Network("offline".into()));
+        let january = ProblemScope::Calendar {
+            id: "team".into(),
+            month_starts_at: 1,
+        };
+        source.note_result("me@x", january, Some("Team"), &failed);
+        source.forget_problems_for_months_except(&BTreeSet::from([1]));
+        assert_eq!(source.problems().len(), 1);
+        source.forget_problems_for_months_except(&BTreeSet::from([2]));
+        assert!(source.problems().is_empty());
     }
 }

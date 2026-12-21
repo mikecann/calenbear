@@ -12,7 +12,7 @@ use crate::editing::Editing;
 use crate::guests_view::render_guests;
 use crate::notes_view::{copy_without_icons, render_notes};
 use crate::panels::{panel_root, render_empty_state};
-use crate::store::{AnswerChoice, Answering, CalendarStore};
+use crate::store::{AnswerChoice, AnswerState, Answering, CalendarStore};
 use crate::theme::{self, solid};
 use crate::ui::{find_event_link, format_when, is_web_address, name_link, TipText};
 
@@ -198,6 +198,8 @@ impl Render for DetailsPanel {
             .filter(|l| !l.trim().is_empty() && !is_web_address(l))
             .map(parse_notes);
         let can_answer = store.can_answer(event);
+        let answer_states = [AnswerChoice::Yes, AnswerChoice::Maybe, AnswerChoice::No]
+            .map(|choice| store.get_answer_state(event, choice));
         let answering = store.answering().clone();
         let can_edit = store.can_edit(event);
         let editing = store.editing().clone();
@@ -297,7 +299,12 @@ impl Render for DetailsPanel {
             .when(!editing_this, |body| {
                 body.map(|body| {
                     if can_answer {
-                        body.child(render_answer_buttons(event, answering, self.store.clone()))
+                        body.child(render_answer_buttons(
+                            event,
+                            answer_states,
+                            answering,
+                            self.store.clone(),
+                        ))
                     } else {
                         body.children(
                             answer
@@ -441,19 +448,16 @@ fn render_edit_button(
         .children(failure.map(|reason| div().text_xs().text_color(solid(0xE5675C)).child(reason)))
 }
 
-/// Going, Maybe and Not going, with your answer lit, for an invite you can
-/// answer from here. A click answers straight away and tells the organizer.
+/// Going, Maybe and Not going (`states`, in that order), with your answer
+/// lit, for an invite you can answer from here. A click answers straight
+/// away, on every copy that doesn't have that answer yet, and tells the
+/// organizer; one already given on every copy can't be clicked.
 fn render_answer_buttons(
     event: &MergedEvent,
+    states: [AnswerState; 3],
     answering: Answering,
     store: Entity<CalendarStore>,
 ) -> impl IntoElement {
-    let current = match event.participation {
-        Participation::Accepted => Some(AnswerChoice::Yes),
-        Participation::Tentative => Some(AnswerChoice::Maybe),
-        Participation::Declined => Some(AnswerChoice::No),
-        _ => None,
-    };
     let sending = match &answering {
         Answering::Sending { event_id, .. } => event.copy_ids.contains(event_id),
         _ => false,
@@ -465,12 +469,12 @@ fn render_answer_buttons(
         _ => None,
     };
     let buttons = [
-        (AnswerChoice::Yes, "Going", 0x4CC38A),
-        (AnswerChoice::Maybe, "Maybe", 0xE0A93B),
-        (AnswerChoice::No, "Not going", 0xE5675C),
+        (AnswerChoice::Yes, "Going", 0x4CC38A, states[0]),
+        (AnswerChoice::Maybe, "Maybe", 0xE0A93B, states[1]),
+        (AnswerChoice::No, "Not going", 0xE5675C, states[2]),
     ]
-    .map(|(choice, label, color)| {
-        let lit = current == Some(choice);
+    .map(|(choice, label, color, state)| {
+        let lit = state.is_given;
         let store = store.clone();
         let event = event.clone();
         div()
@@ -492,7 +496,7 @@ fn render_answer_buttons(
                         .text_color(solid(theme::MUTED))
                 }
             })
-            .when(!lit && !sending, |button| {
+            .when(state.is_needed && !sending, |button| {
                 button
                     .cursor_pointer()
                     .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))

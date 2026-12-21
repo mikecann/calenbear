@@ -85,6 +85,7 @@ impl Shell {
                 this.store.update(cx, |store, cx| store.recheck_access(cx));
             }
         });
+        let layout_changed = cx.observe(&model, |this, _, cx| this.forget_closed_panels(cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -93,12 +94,34 @@ impl Shell {
             dock,
             panels,
             focus,
-            _subscriptions: vec![store_events, store_changed, activated],
+            _subscriptions: vec![store_events, store_changed, activated, layout_changed],
         }
     }
 
     fn list_open_panels(&self, cx: &App) -> Vec<String> {
         self.model.read(cx).layout().panels()
+    }
+
+    /// Panels closed in the dock stop asking for their months to be read.
+    /// A view is kept, so one opened again (or only moved) picks up where
+    /// it was and asks again when it next draws.
+    fn forget_closed_panels(&mut self, cx: &mut Context<Self>) {
+        let open = self.list_open_panels(cx);
+        let closed: Vec<EntityId> = self
+            .panels
+            .borrow()
+            .iter()
+            .filter(|(id, _)| !open.contains(id))
+            .map(|(_, view)| view.entity_id())
+            .collect();
+        if closed.is_empty() {
+            return;
+        }
+        self.store.update(cx, |store, _| {
+            for viewer in closed {
+                store.forget_viewer(viewer);
+            }
+        });
     }
 
     /// Opens another panel of a kind, from the View menu.
@@ -590,7 +613,7 @@ fn describe_access(access: Access) -> (&'static str, Option<(&'static str, bool)
     match access {
         Access::Checking => ("Opening your calendars…", None),
         Access::NeedsAsking => (
-            "Calenbear shows the calendars on this Mac. Nothing leaves it.",
+            "Calenbear shows the calendars on this Mac. It doesn't send them anywhere.",
             Some(("Allow access", true)),
         ),
         Access::Asking => (

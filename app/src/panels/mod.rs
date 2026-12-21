@@ -98,6 +98,16 @@ impl PanelView {
         }
     }
 
+    /// The panel's entity, as the store knows it by (`want_dates`).
+    pub fn entity_id(&self) -> EntityId {
+        match self {
+            PanelView::Week(view) => view.entity_id(),
+            PanelView::Month(view) => view.entity_id(),
+            PanelView::Upcoming(view) => view.entity_id(),
+            PanelView::Details(view) => view.entity_id(),
+        }
+    }
+
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self {
             PanelView::Week(view) => view.read(cx).focus_handle(cx),

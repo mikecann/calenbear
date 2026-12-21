@@ -124,6 +124,10 @@ impl Focusable for MonthPanel {
 
 impl Render for MonthPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Closed and opened again: it shows its dates again.
+        if !self.store.read(cx).is_viewing(cx.entity_id()) {
+            self.want_month(cx);
+        }
         let (starts_at, ends_at) = self.bounds();
         let store = self.store.read(cx);
         let visible = store.list_visible_between(starts_at, ends_at);

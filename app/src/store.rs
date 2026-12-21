@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use calenbear_core::{
-    get_local_midnight, list_visible_events, notes_to_text, CalendarEvent, CalendarInfo,
-    EventDraft, MergedEvent, Participation,
+    get_local_midnight, list_visible_events, merge_duplicate_invites, notes_to_text, CalendarEvent,
+    CalendarInfo, EventDraft, MergedEvent, Participation,
 };
 use calenbear_google::ClientFileProblem;
 use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
@@ -347,6 +347,33 @@ impl CalendarStore {
         for month in self.list_wanted_months().difference(&before) {
             self.read_month(*month, cx);
         }
+        self.forget_unwanted_problems();
+    }
+
+    /// Whether the panel `viewer` has said what it shows (and hasn't been
+    /// closed since).
+    pub fn is_viewing(&self, viewer: EntityId) -> bool {
+        self.viewers.contains_key(&viewer)
+    }
+
+    /// A panel closed: its months aren't read again for it.
+    pub fn forget_viewer(&mut self, viewer: EntityId) {
+        if self.viewers.remove(&viewer).is_some() {
+            self.forget_unwanted_problems();
+        }
+    }
+
+    /// Problems reading months no panel shows won't be cleared by reading
+    /// them again, so they go.
+    fn forget_unwanted_problems(&self) {
+        if let Source::Mac(mac) = &self.source {
+            let starts = self
+                .list_wanted_months()
+                .into_iter()
+                .map(|month| find_month_bounds(month).0)
+                .collect();
+            mac.forget_problems_for_months_except(&starts);
+        }
     }
 
     /// Every month some panel shows.
@@ -357,9 +384,14 @@ impl CalendarStore {
     /// The events to show between `starts_at` and `ends_at`, from shown
     /// calendars, double invites merged and fully declined ones left out.
     pub fn list_visible_between(&self, starts_at: i64, ends_at: i64) -> Vec<MergedEvent> {
+        list_visible_events(self.list_copies_between(starts_at, ends_at))
+    }
+
+    /// Every copy between `starts_at` and `ends_at` on shown calendars.
+    fn list_copies_between(&self, starts_at: i64, ends_at: i64) -> Vec<CalendarEvent> {
         let hidden = &self.settings.hidden_calendar_ids;
         let mut seen: HashSet<&str> = HashSet::new();
-        let copies: Vec<CalendarEvent> = list_months_between(starts_at, ends_at)
+        list_months_between(starts_at, ends_at)
             .into_iter()
             .filter_map(|month| self.months.get(&month))
             .flat_map(MonthLoad::list_events)
@@ -368,8 +400,7 @@ impl CalendarStore {
             // An event over a month's end is in both months' reads.
             .filter(|e| seen.insert(e.id.as_str()))
             .cloned()
-            .collect();
-        list_visible_events(copies)
+            .collect()
     }
 
     pub fn is_reading_between(&self, starts_at: i64, ends_at: i64) -> bool {
@@ -446,6 +477,31 @@ impl CalendarStore {
     /// data, where answers stay in memory).
     pub fn can_answer(&self, event: &MergedEvent) -> bool {
         event.participation != Participation::NotInvited && !event.answer_ids.is_empty()
+    }
+
+    /// Whether some of `event`'s answerable copies already have `choice`
+    /// (lit), and whether some don't (it can be clicked).
+    pub fn get_answer_state(&self, event: &MergedEvent, choice: AnswerChoice) -> AnswerState {
+        let copies = self.list_answer_copies(event);
+        let wanted = choice.to_participation();
+        AnswerState {
+            is_given: copies.iter().any(|(_, now)| *now == Some(wanted)),
+            is_needed: !list_copies_needing(&copies, wanted).is_empty(),
+        }
+    }
+
+    /// The answerable copies of `event`, each with its answer as read
+    /// (`None` when it isn't in the months read).
+    fn list_answer_copies(&self, event: &MergedEvent) -> Vec<(String, Option<Participation>)> {
+        event
+            .answer_ids
+            .iter()
+            .map(|id| (id.clone(), self.find_copy(id).map(|c| c.participation)))
+            .collect()
+    }
+
+    fn list_copies_to_answer(&self, event: &MergedEvent, choice: AnswerChoice) -> Vec<String> {
+        list_copies_needing(&self.list_answer_copies(event), choice.to_participation())
     }
 
     /// Labels of the places a Google account can be signed in from
@@ -571,7 +627,11 @@ impl CalendarStore {
             return;
         }
         let event_id = event.shown.id.clone();
-        let copy_ids = event.answer_ids.clone();
+        // Only the copies that don't have this answer yet.
+        let copy_ids = self.list_copies_to_answer(event, choice);
+        if copy_ids.is_empty() {
+            return;
+        }
         let before: Vec<(String, Participation)> =
             self.set_participation(&copy_ids, choice.to_participation());
         self.answering = Answering::Sending {
@@ -834,14 +894,39 @@ impl CalendarStore {
             return;
         }
         let id = picked.shown.id.clone();
-        let calendar_ids = picked.calendar_ids.clone();
-        self.picked = self
-            .list_visible_between(starts_at, ends_at)
-            .into_iter()
-            .find(|e| {
-                e.shown.id == id || e.calendar_ids == calendar_ids && e.shown.starts_at == starts_at
-            });
+        let copy_ids = picked.copy_ids.clone();
+        // Declined ones too: one just declined stays picked, so Details can
+        // say if Google wouldn't take the answer.
+        let merged = merge_duplicate_invites(self.list_copies_between(starts_at, ends_at));
+        let same = merged.iter().position(|e| e.shown.id == id).or_else(|| {
+            merged
+                .iter()
+                .position(|e| e.copy_ids.iter().any(|c| copy_ids.contains(c)))
+        });
+        self.picked = same.map(|index| merged[index].clone());
     }
+}
+
+/// How one answer stands on an invite's copies, for its button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnswerState {
+    /// Some copy has this answer: the button's lit.
+    pub is_given: bool,
+    /// Some copy doesn't: the button answers those.
+    pub is_needed: bool,
+}
+
+/// The copies (id, answer as read) that don't have `wanted` yet, so an
+/// answer goes only where it changes something.
+fn list_copies_needing(
+    copies: &[(String, Option<Participation>)],
+    wanted: Participation,
+) -> Vec<String> {
+    copies
+        .iter()
+        .filter(|(_, now)| *now != Some(wanted))
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// The first of each month the dates `starts_at..ends_at` touch.
@@ -874,4 +959,27 @@ fn find_month_bounds(month: MonthKey) -> (i64, i64) {
         get_local_midnight(month, &Local),
         get_local_midnight(next, &Local),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob: gpui_kit has a `test` of its own.
+    use super::{list_copies_needing, Participation};
+
+    #[test]
+    fn an_answer_goes_only_to_copies_without_it() {
+        let copies = [
+            ("going".to_string(), Some(Participation::Accepted)),
+            ("pending".to_string(), Some(Participation::Pending)),
+            ("unread".to_string(), None),
+        ];
+        assert_eq!(
+            list_copies_needing(&copies, Participation::Accepted),
+            ["pending", "unread"]
+        );
+        assert_eq!(
+            list_copies_needing(&copies, Participation::Declined).len(),
+            3
+        );
+    }
 }

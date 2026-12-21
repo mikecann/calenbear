@@ -833,10 +833,23 @@ impl CalendarStore {
     }
 
     /// A saved edit, shown before Google's copy is read again.
+    /// The meeting's other copies lose a place or notes the edit cleared,
+    /// or the shown copy would borrow them straight back (until the next
+    /// read of a Mac copy that hasn't caught up).
     fn show_edit(&mut self, copy_id: &str, now: &EventDraft) {
         let was = self.editing.session().map(|s| s.was.clone());
+        let notes_changed = was
+            .as_ref()
+            .is_none_or(|was| was.notes.trim_end() != now.notes.trim_end());
+        let place_changed = was
+            .as_ref()
+            .is_none_or(|was| was.place.trim() != now.place.trim());
+        let other_ids = self.list_other_copy_ids(copy_id);
         for load in self.months.values_mut() {
             load.edit_events(|event| {
+                if other_ids.contains(&event.id) {
+                    clear_cleared_details(event, now, place_changed, notes_changed);
+                }
                 if event.id != copy_id {
                     return;
                 }
@@ -845,14 +858,30 @@ impl CalendarStore {
                 event.starts_at = now.starts_at;
                 event.ends_at = now.ends_at;
                 // Unchanged notes keep the call details Google adds.
-                if was
-                    .as_ref()
-                    .is_none_or(|was| was.notes.trim_end() != now.notes.trim_end())
-                {
+                if notes_changed {
                     event.notes = Some(now.notes.trim_end().to_string()).filter(|n| !n.is_empty());
                 }
             });
         }
+    }
+
+    /// The ids of the other copies merged with `copy_id`, as it's shown now.
+    fn list_other_copy_ids(&self, copy_id: &str) -> HashSet<String> {
+        let Some(copy) = self.find_copy(copy_id) else {
+            return HashSet::new();
+        };
+        let copies = self.list_copies_between(copy.starts_at, copy.ends_at.max(copy.starts_at + 1));
+        merge_duplicate_invites(copies)
+            .into_iter()
+            .find(|merged| merged.copy_ids.iter().any(|id| id == copy_id))
+            .map(|merged| {
+                merged
+                    .copy_ids
+                    .into_iter()
+                    .filter(|id| id != copy_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn picked(&self) -> Option<&MergedEvent> {
@@ -906,6 +935,22 @@ impl CalendarStore {
                 .position(|e| e.copy_ids.iter().any(|c| copy_ids.contains(c)))
         });
         self.picked = same.map(|index| merged[index].clone());
+    }
+}
+
+/// On another copy of an edited meeting: the place and notes the edit
+/// cleared (changed to nothing), cleared here too. Nothing else changes.
+fn clear_cleared_details(
+    event: &mut CalendarEvent,
+    now: &EventDraft,
+    place_changed: bool,
+    notes_changed: bool,
+) {
+    if place_changed && now.place.trim().is_empty() {
+        event.location = None;
+    }
+    if notes_changed && now.notes.trim().is_empty() {
+        event.notes = None;
     }
 }
 
@@ -966,7 +1011,56 @@ fn find_month_bounds(month: MonthKey) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui_kit has a `test` of its own.
-    use super::{list_copies_needing, Participation};
+    use super::{clear_cleared_details, list_copies_needing, Participation};
+    use calenbear_core::{CalendarEvent, EventDraft};
+
+    #[test]
+    fn a_cleared_place_is_cleared_on_the_other_copies_too() {
+        let mut exchange = CalendarEvent {
+            id: "x".into(),
+            invite_uid: Some("uid".into()),
+            calendar_id: "exchange".into(),
+            title: "Review".into(),
+            starts_at: 0,
+            ends_at: 60,
+            all_day: false,
+            location: Some("Room 1".into()),
+            notes: Some("Agenda".into()),
+            url: Some("https://zoom.example/1".into()),
+            participation: Participation::Accepted,
+            guests: Vec::new(),
+            editable: false,
+            busy_only: false,
+            answerable: false,
+            organised_by_you: false,
+            from_google: false,
+        };
+        let now = EventDraft {
+            title: "Review".into(),
+            place: " ".into(),
+            notes: "Agenda".into(),
+            starts_at: 0,
+            ends_at: 60,
+            all_day: false,
+        };
+        // Notes untouched: they stay.
+        clear_cleared_details(&mut exchange, &now, true, false);
+        assert_eq!(exchange.location, None);
+        assert_eq!(exchange.notes.as_deref(), Some("Agenda"));
+        // A place that was already empty wasn't cleared by the edit.
+        let mut other = exchange.clone();
+        other.location = Some("Room 2".into());
+        clear_cleared_details(&mut other, &now, false, false);
+        assert_eq!(other.location.as_deref(), Some("Room 2"));
+        // Notes cleared.
+        let cleared = EventDraft {
+            notes: String::new(),
+            ..now
+        };
+        clear_cleared_details(&mut other, &cleared, false, true);
+        assert_eq!(other.notes, None);
+        assert!(other.url.is_some(), "the link isn't part of the form");
+    }
 
     #[test]
     fn an_answer_goes_only_to_copies_without_it() {

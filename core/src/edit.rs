@@ -231,12 +231,20 @@ fn parse_numeric_date(text: &str, year: i32) -> Result<NaiveDate, DateProblem> {
         [first, second] => (number(first)?, number(second)?, year),
         [first, second, typed_year] => {
             let typed = i32::try_from(number(typed_year)?).map_err(|_| DateProblem::NotADate)?;
-            // "26" is 2026.
-            let year = if typed < 100 { 2000 + typed } else { typed };
+            // "26" is 2026, by what was typed: "026" and "0026" aren't.
+            let year = match typed_year.len() {
+                1 | 2 => 2000 + typed,
+                4 => typed,
+                _ => return Err(DateProblem::NotADate),
+            };
             (number(first)?, number(second)?, year)
         }
         _ => return Err(DateProblem::NotADate),
     };
+    // Not offered two dates in the year 226 either.
+    if year < 1000 {
+        return Err(DateProblem::NotADate);
+    }
     let day_first = NaiveDate::from_ymd_opt(year, second, first);
     let month_first = NaiveDate::from_ymd_opt(year, first, second);
     match (day_first, month_first) {
@@ -359,7 +367,16 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 12, 17)
         );
         assert_eq!(parse_date("17 Dec 226", 2026), Err(DateProblem::NotADate));
-        for text in ["17 Dec26", "Dec 17 0026", "17/12/226", "0026-12-17"] {
+        for text in [
+            "17 Dec26",
+            "Dec 17 0026",
+            "17/12/226",
+            "0026-12-17",
+            "17/12/0026",
+            "17/12/026",
+            "3/4/226",
+            "3/4/0226",
+        ] {
             assert_eq!(parse_date(text, 2026), Err(DateProblem::NotADate), "{text}");
         }
         assert_eq!(

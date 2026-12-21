@@ -207,7 +207,11 @@ mod tests {
             name_link("https://example.zoom.us/j/1"),
             "Join Zoom meeting"
         );
-        assert_eq!(name_link("https://meet.google.com/abc"), "Join Google Meet");
+        assert_eq!(
+            name_link("https://meet.google.com/abc-defg-hij"),
+            "Join Google Meet"
+        );
+        assert_eq!(name_link("https://zoom.us/download"), "Open zoom.us");
         assert_eq!(name_link("https://www.example.com/x"), "Open example.com");
     }
 

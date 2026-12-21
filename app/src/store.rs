@@ -390,16 +390,17 @@ impl CalendarStore {
     /// Every copy between `starts_at` and `ends_at` on shown calendars.
     fn list_copies_between(&self, starts_at: i64, ends_at: i64) -> Vec<CalendarEvent> {
         let hidden = &self.settings.hidden_calendar_ids;
-        let found = list_months_between(starts_at, ends_at)
+        let mut seen: HashSet<&str> = HashSet::new();
+        list_months_between(starts_at, ends_at)
             .into_iter()
-            .filter_map(|month| Some((month, self.months.get(&month)?)))
-            .flat_map(|(month, load)| load.list_events().iter().map(move |e| (month, e)))
-            .filter(|(_, e)| is_between(e, starts_at, ends_at))
-            .filter(|(_, e)| !hidden.contains(&e.calendar_id));
-        // The month the span really starts in: a merge span (`find_merge_span`)
-        // starts a second early.
-        let home = find_month_of(starts_at + 1);
-        keep_home_copies(found, home).into_iter().cloned().collect()
+            .filter_map(|month| self.months.get(&month))
+            .flat_map(MonthLoad::list_events)
+            .filter(|e| is_between(e, starts_at, ends_at))
+            .filter(|e| !hidden.contains(&e.calendar_id))
+            // An event over a month's end is in both months' reads.
+            .filter(|e| seen.insert(e.id.as_str()))
+            .cloned()
+            .collect()
     }
 
     pub fn is_reading_between(&self, starts_at: i64, ends_at: i64) -> bool {
@@ -869,7 +870,7 @@ impl CalendarStore {
         let Some(copy) = self.find_copy(copy_id) else {
             return HashSet::new();
         };
-        let (starts_at, ends_at) = find_merge_span(&copy);
+        let (starts_at, ends_at) = find_own_span(&copy);
         merge_duplicate_invites(self.list_copies_between(starts_at, ends_at))
             .into_iter()
             .find(|merged| merged.copy_ids.iter().any(|id| id == copy_id))
@@ -916,15 +917,10 @@ impl CalendarStore {
     /// another copy, or gone (deleted, or its calendar hidden).
     fn refresh_picked(&mut self) {
         let Some(picked) = &self.picked else { return };
-        // Its own months: the second before a 1st's midnight is in a month
-        // that may not be read.
-        if self.is_reading_between(
-            picked.shown.starts_at,
-            picked.shown.ends_at.max(picked.shown.starts_at + 1),
-        ) {
+        let (starts_at, ends_at) = find_own_span(&picked.shown);
+        if self.is_reading_between(starts_at, ends_at) {
             return;
         }
-        let (starts_at, ends_at) = find_merge_span(&picked.shown);
         let id = picked.shown.id.clone();
         let copy_ids = picked.copy_ids.clone();
         // Declined ones too: one just declined stays picked, so Details can
@@ -939,46 +935,16 @@ impl CalendarStore {
     }
 }
 
-/// Each copy once, from the months' reads it was `found` in (month, copy):
-/// one over a month's end is in both, and an earlier month's read from
-/// before it moved can still hold it at its old time. The read of `home`,
-/// the month being looked at, wins; else the first.
-fn keep_home_copies<'a>(
-    found: impl IntoIterator<Item = (MonthKey, &'a CalendarEvent)>,
-    home: Option<MonthKey>,
-) -> Vec<&'a CalendarEvent> {
-    let mut kept: Vec<&CalendarEvent> = Vec::new();
-    let mut index_of: HashMap<&str, usize> = HashMap::new();
-    for (month, copy) in found {
-        let is_home = Some(month) == home;
-        match index_of.get(copy.id.as_str()) {
-            None => {
-                index_of.insert(copy.id.as_str(), kept.len());
-                kept.push(copy);
-            }
-            Some(&index) if is_home => kept[index] = copy,
-            Some(_) => {}
-        }
-    }
-    kept
-}
-
-/// The month `at` falls in, here.
-fn find_month_of(at: i64) -> Option<MonthKey> {
-    let day = Local.timestamp_opt(at, 0).earliest()?.date_naive();
-    day.with_day(1)
-}
-
-/// Whether `event` overlaps `[starts_at, ends_at)`.
+/// Whether `event` is in `[starts_at, ends_at)`: it overlaps it, or it's
+/// a copy of no length that starts in it (which overlaps nothing).
 fn is_between(event: &CalendarEvent, starts_at: i64, ends_at: i64) -> bool {
-    event.starts_at < ends_at && event.ends_at > starts_at
+    event.starts_at < ends_at && (event.ends_at > starts_at || event.starts_at >= starts_at)
 }
 
-/// The span to read for every copy `copy` could be merged with. They all
-/// start when it does, so the span takes in the second before: a copy of
-/// no length there doesn't overlap anything starting at it.
-fn find_merge_span(copy: &CalendarEvent) -> (i64, i64) {
-    (copy.starts_at - 1, copy.ends_at.max(copy.starts_at + 1))
+/// The span to look in for `copy`'s other copies, which all start when it
+/// does: its own, at least a second long.
+fn find_own_span(copy: &CalendarEvent) -> (i64, i64) {
+    (copy.starts_at, copy.ends_at.max(copy.starts_at + 1))
 }
 
 /// On another copy of an edited meeting: the place and notes the edit
@@ -1055,63 +1021,14 @@ fn find_month_bounds(month: MonthKey) -> (i64, i64) {
 mod tests {
     // Not a glob: gpui_kit has a `test` of its own.
     use super::{
-        clear_cleared_details, find_merge_span, find_month_of, is_between, keep_home_copies,
-        list_copies_needing, Participation,
+        clear_cleared_details, find_own_span, is_between, list_copies_needing, list_months_between,
+        Participation,
     };
     use calenbear_core::{CalendarEvent, EventDraft};
-    use chrono::{Local, TimeZone};
+    use chrono::{Local, NaiveDate, TimeZone};
 
-    #[test]
-    fn a_copy_in_two_months_reads_is_taken_from_the_month_it_starts_in() {
-        let at = |month: u32, day: u32, hour: u32, minute: u32| {
-            Local
-                .with_ymd_and_hms(2026, month, day, hour, minute, 0)
-                .earliest()
-                .unwrap()
-                .timestamp()
-        };
-        let copy = |starts_at: i64| CalendarEvent {
-            id: "x".into(),
-            invite_uid: None,
-            calendar_id: "c".into(),
-            title: "Review".into(),
-            starts_at,
-            ends_at: starts_at + 3600,
-            all_day: false,
-            location: None,
-            notes: None,
-            url: None,
-            participation: Participation::Accepted,
-            guests: Vec::new(),
-            editable: false,
-            busy_only: false,
-            answerable: false,
-            organised_by_you: false,
-            from_google: false,
-        };
-        // November's read still has it at 11:30 pm on the 30th; it's since
-        // moved to midnight on 1 December, as December's read has it.
-        let stale = copy(at(11, 30, 23, 30));
-        let current = copy(at(12, 1, 0, 0));
-        let november = find_month_of(stale.starts_at).unwrap();
-        let december = find_month_of(current.starts_at).unwrap();
-        // Looking from a second before it, as refreshing it does.
-        let (starts_at, ends_at) = find_merge_span(&current);
-        assert!(is_between(&stale, starts_at, ends_at));
-        let home = find_month_of(starts_at + 1);
-        for found in [
-            vec![(november, &stale), (december, &current)],
-            vec![(december, &current), (november, &stale)],
-        ] {
-            let kept = keep_home_copies(found, home);
-            assert_eq!(kept.len(), 1);
-            assert_eq!(kept[0].starts_at, current.starts_at);
-        }
-    }
-
-    #[test]
-    fn every_copy_starting_with_an_edited_one_is_looked_at() {
-        let copy = |id: &str, starts_at: i64, ends_at: i64| CalendarEvent {
+    fn copy(id: &str, starts_at: i64, ends_at: i64) -> CalendarEvent {
+        CalendarEvent {
             id: id.into(),
             invite_uid: Some("uid".into()),
             calendar_id: id.into(),
@@ -1129,19 +1046,47 @@ mod tests {
             answerable: false,
             organised_by_you: false,
             from_google: false,
-        };
-        // A copy of no length, and a longer copy at the same start, from
-        // either of them.
-        for edited in [copy("edited", 100, 100), copy("edited", 100, 200)] {
-            let (starts_at, ends_at) = find_merge_span(&edited);
-            for other in [
-                copy("empty", 100, 100),
-                copy("long", 100, 400),
-                edited.clone(),
-            ] {
+        }
+    }
+
+    #[test]
+    fn every_copy_starting_with_a_picked_or_edited_one_is_looked_at() {
+        let ten = 36_000;
+        // A copy of no length, picked or merged with a longer one.
+        for shown in [copy("empty", ten, ten), copy("long", ten, ten + 1800)] {
+            let (starts_at, ends_at) = find_own_span(&shown);
+            for other in [copy("empty", ten, ten), copy("long", ten, ten + 1800)] {
                 assert!(is_between(&other, starts_at, ends_at), "{}", other.id);
             }
         }
+        // Nor does a copy of no length elsewhere count.
+        let (starts_at, ends_at) = find_own_span(&copy("long", ten, ten + 1800));
+        assert!(!is_between(
+            &copy("later", ten + 1800, ten + 1800),
+            starts_at,
+            ends_at
+        ));
+        assert!(!is_between(
+            &copy("before", ten - 1, ten - 1),
+            starts_at,
+            ends_at
+        ));
+    }
+
+    #[test]
+    fn an_event_at_midnight_on_the_1st_looks_only_at_its_own_month() {
+        // January's read may still hold a record of it from before it
+        // moved (31 Jan 11:30 pm to 12:15 am): it isn't looked at.
+        let midnight = Local
+            .with_ymd_and_hms(2026, 2, 1, 0, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let (starts_at, ends_at) = find_own_span(&copy("moved", midnight, midnight + 3600));
+        assert_eq!(
+            list_months_between(starts_at, ends_at),
+            vec![NaiveDate::from_ymd_opt(2026, 2, 1).unwrap()]
+        );
     }
 
     #[test]

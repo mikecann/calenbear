@@ -8,8 +8,9 @@
 use std::io::Write as _;
 
 use calenbear_core::{
-    find_note_problems, list_guests, list_html_tags, list_visible_events, notes_to_html,
-    parse_notes, GuestAnswer, NoteProblems, Participation, COPY_SCHEME,
+    find_link_host, find_note_problems, find_shown_link, is_call_link, list_guests, list_html_tags,
+    list_note_links, list_visible_events, notes_to_html, parse_notes, GuestAnswer, NoteProblems,
+    Participation, COPY_SCHEME,
 };
 use calenbear_eventkit::{read_access_status, AccessStatus};
 
@@ -129,7 +130,17 @@ fn build_report() -> Result<serde_json::Value, String> {
     // What Details offers: Edit on your own events, and an invite you
     // were sent should never be one of them.
     let (mut editable, mut editable_invites) = (0, 0);
+    // Join: events with any link on a call service's site, and how many of
+    // those Upcoming would offer Join on (a meeting's link, not its
+    // download page), so a stricter call-link rule can be checked.
+    let (mut on_call_sites, mut joinable) = (0, 0);
     for event in list_visible_events(events.clone()) {
+        if has_call_site_link(&event.shown) {
+            on_call_sites += 1;
+            if find_shown_link(&event.shown).is_some_and(|link| is_call_link(&link)) {
+                joinable += 1;
+            }
+        }
         if event.shown.guests.iter().filter(|g| g.is_me).count() > 1 {
             guests.shown_with_both_addresses_marked += 1;
         }
@@ -162,7 +173,30 @@ fn build_report() -> Result<serde_json::Value, String> {
         "events_with_problems": with_problems,
         "events_with_addresses_but_no_links": with_addresses_but_no_links,
         "events_whose_html_is_off": markdown_mismatches,
+        "events_with_a_call_site_link": on_call_sites,
+        "of_those_offering_join": joinable,
     }))
+}
+
+/// Whether any of the event's links (its URL, place or notes) is on a video
+/// call service's site, meeting or not.
+fn has_call_site_link(event: &calenbear_core::CalendarEvent) -> bool {
+    let notes = event.notes.as_deref().map(parse_notes).unwrap_or_default();
+    let mut links: Vec<String> = list_note_links(&notes).map(str::to_string).collect();
+    links.extend(event.url.iter().chain(&event.location).cloned());
+    links.iter().any(|link| {
+        let host = find_link_host(link).to_ascii_lowercase();
+        [
+            "zoom.us",
+            "meet.google.com",
+            "teams.microsoft.com",
+            "teams.live.com",
+            "whereby.com",
+            "webex.com",
+        ]
+        .iter()
+        .any(|site| host == *site || host.ends_with(&format!(".{site}")))
+    })
 }
 
 #[derive(Default)]

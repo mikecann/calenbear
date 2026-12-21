@@ -6,16 +6,24 @@
 #   scripts/install-app.sh            build, install, open
 #   scripts/install-app.sh --no-open  build and install only (reopens it,
 #                                     in the background, if it was running)
-#   scripts/install-app.sh --demo     also open a copy on made-up data
+#   scripts/install-app.sh --demo     also open a second copy on made-up
+#                                     data, with settings in a scratch folder
 #   scripts/install-app.sh --force    install even over a newer build
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bundle_id="app.mikecann.calenbear"
 open_after=true
+open_demo=false
 for arg in "$@"; do
   case "$arg" in
     --no-open) open_after=false ;;
+    --demo) open_demo=true ;;
+    --force) ;;
+    *)
+      echo "Unknown option: $arg (try --no-open, --demo or --force)" >&2
+      exit 2
+      ;;
   esac
 done
 
@@ -71,7 +79,10 @@ identity="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple 
 if [ -n "$identity" ]; then
   codesign --force --timestamp=none --sign "$identity" "$out"
 else
-  codesign --force --sign - --requirements "=designated => identifier \"$bundle_id\"" "$out"
+  # Ad hoc: the requirement stays the default one, tied to this build's
+  # hash. A bundle identifier alone would be met by any ad hoc app that
+  # names itself the same, and keychain items trust that requirement.
+  codesign --force --sign - "$out"
 fi
 
 was_running=false
@@ -89,4 +100,11 @@ elif [ "$was_running" = true ]; then
   # An update shouldn't leave it closed, or take the focus: back it comes,
   # behind whatever is in front.
   open -g /Applications/Calenbear.app
+fi
+if [ "$open_demo" = true ]; then
+  # A second copy on made-up data, its settings and layout in a folder of
+  # its own, so it never shows or changes the real ones.
+  demo_settings="$(mktemp -d -t calenbear-demo)"
+  open -n --env CALENBEAR_DEMO=1 --env CALENBEAR_SETTINGS_DIR="$demo_settings" /Applications/Calenbear.app
+  echo "Opened a demo copy (settings in $demo_settings)"
 fi

@@ -22,9 +22,10 @@ pub fn is_web_address(text: &str) -> bool {
 }
 
 /// The event's link to open: its own URL or location if it's a web address,
-/// or else the first video call link in its notes (Google Meet invites,
-/// some Zoom ones). `note_links` are the links in its notes, as
-/// `list_note_links` finds them.
+/// or else a video call link in its notes (Google Meet invites, some Zoom
+/// ones): the first that looks like a meeting's (`is_meeting_link`), else
+/// the first on a call service at all. `note_links` are the links in its
+/// notes, as `list_note_links` finds them.
 pub fn find_event_link<'a>(
     event: &CalendarEvent,
     note_links: impl IntoIterator<Item = &'a str>,
@@ -35,10 +36,15 @@ pub fn find_event_link<'a>(
         .find(|text| is_web_address(text))
         .cloned()
         .or_else(|| {
-            note_links
+            let calls: Vec<&str> = note_links
                 .into_iter()
-                .find(|link| is_call_link(link))
-                .map(str::to_string)
+                .filter(|link| is_call_link(link))
+                .collect();
+            calls
+                .iter()
+                .find(|link| is_meeting_link(link))
+                .or(calls.first())
+                .map(|link| link.to_string())
         })
 }
 
@@ -68,10 +74,19 @@ pub fn find_link_host(url: &str) -> String {
 pub fn find_call_service(url: &str) -> Option<CallService> {
     let parsed = url::Url::parse(url.trim()).ok()?;
     let host = parsed.host_str()?.trim_start_matches("www.");
+    // The services' help pages and blogs.
+    let site = host.to_ascii_lowercase();
+    if ["support.", "blog.", "help."]
+        .iter()
+        .any(|prefix| site.starts_with(prefix))
+    {
+        return None;
+    }
     let (service, site_pages): (CallService, &[&str]) = if is_on_domain(host, "zoom.us") {
         (
             CallService::Zoom,
             &[
+                "test",
                 "download",
                 "pricing",
                 "signin",
@@ -116,6 +131,50 @@ pub fn find_call_service(url: &str) -> Option<CallService> {
 /// Whether a link is a video call, for the Join button in Upcoming.
 pub fn is_call_link(url: &str) -> bool {
     find_call_service(url).is_some()
+}
+
+/// Whether a call link has the shape of a meeting's own link (Zoom's
+/// `/j/<id>`, a Meet code, a Teams `meetup-join`), rather than merely
+/// being on a call service, to pick it over other pages there.
+fn is_meeting_link(url: &str) -> bool {
+    let Some(service) = find_call_service(url) else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default();
+    match service {
+        CallService::Zoom => matches!(segments.as_slice(), [kind, _, ..]
+            if ["j", "s", "w", "my", "wc", "webinar", "meeting"].contains(kind)),
+        CallService::GoogleMeet => match segments.as_slice() {
+            [code] => is_meet_code(code),
+            ["lookup", _] => true,
+            _ => false,
+        },
+        CallService::Teams => {
+            matches!(
+                segments.as_slice(),
+                ["l", "meetup-join", _, ..] | ["meet", _, ..]
+            ) || parsed
+                .query_pairs()
+                .any(|(key, value)| key == "url" && value.contains("meetup-join"))
+        }
+        // Any page on Whereby but its own is a room.
+        CallService::Whereby => true,
+    }
+}
+
+/// A Google Meet code: "abc-defg-hij".
+fn is_meet_code(code: &str) -> bool {
+    let parts: Vec<&str> = code.split('-').collect();
+    parts.iter().map(|p| p.len()).eq([3, 4, 3])
+        && parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Whether `host` is `domain` or one of its subdomains.
@@ -185,6 +244,55 @@ mod tests {
             "https://whereby.com/pricing",
         ] {
             assert!(!is_call_link(link), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_meetings_link_in_the_notes_beats_other_pages_on_the_service() {
+        let join = "https://zoom.us/j/123456789";
+        for other in [
+            "https://zoom.us/test",
+            "https://support.zoom.us/hc/en-us/articles/1",
+            "https://blog.zoom.us/some-post",
+            "https://zoom.us/profile",
+        ] {
+            let links = [other, join];
+            assert_eq!(
+                find_event_link(&event_with_notes(None), links).as_deref(),
+                Some(join),
+                "{other}"
+            );
+        }
+        // With no meeting-shaped link, the first call link still opens.
+        assert_eq!(
+            find_event_link(&event_with_notes(None), ["https://zoom.us/profile"]).as_deref(),
+            Some("https://zoom.us/profile")
+        );
+        assert!(is_meeting_link(
+            "https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Ameeting_x"
+        ));
+        assert!(!is_call_link("https://help.zoom.us/x"));
+    }
+
+    fn event_with_notes(notes: Option<&str>) -> CalendarEvent {
+        CalendarEvent {
+            id: "e".into(),
+            invite_uid: None,
+            calendar_id: "c".into(),
+            title: "Sync".into(),
+            starts_at: 0,
+            ends_at: 60,
+            all_day: false,
+            location: None,
+            notes: notes.map(str::to_string),
+            url: None,
+            participation: crate::model::Participation::Accepted,
+            guests: Vec::new(),
+            editable: false,
+            busy_only: false,
+            answerable: false,
+            organised_by_you: false,
+            from_google: false,
         }
     }
 

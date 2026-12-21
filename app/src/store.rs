@@ -926,37 +926,13 @@ impl CalendarStore {
         // Declined ones too: one just declined stays picked, so Details can
         // say if Google wouldn't take the answer.
         let merged = merge_duplicate_invites(self.list_copies_between(starts_at, ends_at));
-        if let Some(same) = find_same_event(merged, &id, &copy_ids) {
-            self.picked = Some(same);
-            return;
-        }
-        // Moved: wherever a copy of it is read now.
-        let Some(moved) = copy_ids.iter().find_map(|copy_id| self.find_copy(copy_id)) else {
-            self.picked = None;
-            return;
-        };
-        let (starts_at, ends_at) = find_own_span(&moved);
-        if self.is_reading_between(starts_at, ends_at) {
-            return;
-        }
-        let merged = merge_duplicate_invites(self.list_copies_between(starts_at, ends_at));
-        self.picked = find_same_event(merged, &id, &copy_ids);
+        let same = merged.iter().position(|e| e.shown.id == id).or_else(|| {
+            merged
+                .iter()
+                .position(|e| e.copy_ids.iter().any(|c| copy_ids.contains(c)))
+        });
+        self.picked = same.map(|index| merged[index].clone());
     }
-}
-
-/// Of `merged`, the event shown as `id`, or else one holding any of
-/// `copy_ids` (merged with another copy since).
-fn find_same_event(
-    mut merged: Vec<MergedEvent>,
-    id: &str,
-    copy_ids: &[String],
-) -> Option<MergedEvent> {
-    let index = merged.iter().position(|e| e.shown.id == id).or_else(|| {
-        merged
-            .iter()
-            .position(|e| e.copy_ids.iter().any(|c| copy_ids.contains(c)))
-    })?;
-    Some(merged.swap_remove(index))
 }
 
 /// Whether `event` is in `[starts_at, ends_at)`: it overlaps it, or it's
@@ -1045,10 +1021,10 @@ fn find_month_bounds(month: MonthKey) -> (i64, i64) {
 mod tests {
     // Not a glob: gpui_kit has a `test` of its own.
     use super::{
-        clear_cleared_details, find_own_span, find_same_event, is_between, list_copies_needing,
-        list_months_between, Participation,
+        clear_cleared_details, find_own_span, is_between, list_copies_needing, list_months_between,
+        Participation,
     };
-    use calenbear_core::{merge_duplicate_invites, CalendarEvent, EventDraft};
+    use calenbear_core::{CalendarEvent, EventDraft};
     use chrono::{Local, NaiveDate, TimeZone};
 
     fn copy(id: &str, starts_at: i64, ends_at: i64) -> CalendarEvent {
@@ -1095,23 +1071,6 @@ mod tests {
             starts_at,
             ends_at
         ));
-    }
-
-    #[test]
-    fn a_picked_event_moved_earlier_is_found_at_its_new_time() {
-        let ten = 36_000;
-        let was = copy("moved", ten, ten + 1800);
-        let picked = merge_duplicate_invites(vec![was.clone()]).remove(0);
-        // Moved to 9:30 to 10:00: no longer in its old span...
-        let now = copy("moved", ten - 1800, ten);
-        let (starts_at, ends_at) = find_own_span(&was);
-        assert!(!is_between(&now, starts_at, ends_at));
-        // ...but in its new one, found by its copy's id.
-        let (starts_at, ends_at) = find_own_span(&now);
-        assert!(is_between(&now, starts_at, ends_at));
-        let merged = merge_duplicate_invites(vec![now]);
-        let found = find_same_event(merged, &picked.shown.id, &picked.copy_ids).unwrap();
-        assert_eq!(found.shown.starts_at, ten - 1800);
     }
 
     #[test]

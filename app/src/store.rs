@@ -3,13 +3,16 @@
 //! picked event. Panels ask for the dates they show; the store reads the
 //! months those cover, once, and again when the calendars change.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use calenbear_core::{
     get_local_midnight, list_visible_events, notes_to_text, CalendarEvent, CalendarInfo,
     EventDraft, MergedEvent, Participation,
 };
+use calenbear_google::ClientFileProblem;
 use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
@@ -19,7 +22,8 @@ use crate::access::{transition_access, Access, AccessEvent};
 use crate::editing::{transition_editing, EditSession, Editing, EditingEvent};
 use crate::month_load::{transition_month, MonthLoad, MonthLoadEvent};
 use crate::settings::Settings;
-use crate::source::Source;
+use crate::sign_in::{transition_sign_in, GoogleSignIn, SignInEvent};
+use crate::source::{AccountProblem, AnswerOutcome, Source};
 use crate::theme;
 
 /// Calendar changes come in bursts; one reload per burst.
@@ -32,15 +36,6 @@ const CLOCK_TICK: Duration = Duration::from_secs(30);
 const GOOGLE_POLL: Duration = Duration::from_secs(90);
 /// How long a Google sign-in waits for the browser to come back.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
-
-/// Where adding a Google account is up to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GoogleSignIn {
-    Idle,
-    /// The browser is open on Google's page.
-    Waiting,
-    Failed(String),
-}
 
 /// What answering an invite is up to, for the event being answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,14 +94,19 @@ pub struct CalendarStore {
     settings: Settings,
     calendars: Vec<CalendarInfo>,
     months: BTreeMap<MonthKey, MonthLoad>,
-    /// Every month a panel has asked for, read once access is granted and
-    /// again whenever the calendars change.
-    wanted: BTreeSet<MonthKey>,
+    /// The months each panel shows, by panel: read when a panel first shows
+    /// one, and again whenever the calendars change or Google is polled.
+    /// A month no panel shows any more keeps its last read, unread again.
+    viewers: HashMap<EntityId, BTreeSet<MonthKey>>,
     next_generation: u64,
     picked: Option<MergedEvent>,
     google_sign_in: GoogleSignIn,
-    /// Labels of the OAuth clients in google-client.json, read at launch.
-    google_clients: Vec<String>,
+    /// Set to stop the sign-in being waited for (Cancel).
+    sign_in_cancelled: Arc<AtomicBool>,
+    next_sign_in_attempt: u64,
+    /// Labels of the OAuth clients in google-client.json, read at launch,
+    /// or why there are none.
+    google_clients: Result<Vec<String>, ClientFileProblem>,
     answering: Answering,
     editing: Editing,
     reads: Vec<Task<()>>,
@@ -125,15 +125,19 @@ impl CalendarStore {
             settings,
             calendars: Vec::new(),
             months: BTreeMap::new(),
-            wanted: BTreeSet::new(),
+            viewers: HashMap::new(),
             next_generation: 0,
             picked: None,
             google_sign_in: GoogleSignIn::Idle,
-            google_clients: crate::source::load_clients()
-                .into_iter()
-                .enumerate()
-                .map(|(i, c)| c.label.unwrap_or_else(|| format!("Google {}", i + 1)))
-                .collect(),
+            sign_in_cancelled: Arc::new(AtomicBool::new(false)),
+            next_sign_in_attempt: 0,
+            google_clients: crate::source::load_clients().map(|clients| {
+                clients
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| c.label.unwrap_or_else(|| format!("Google {}", i + 1)))
+                    .collect()
+            }),
             answering: Answering::Idle,
             editing: Editing::Idle,
             reads: Vec::new(),
@@ -144,6 +148,12 @@ impl CalendarStore {
             Source::Demo => calenbear_eventkit::AccessStatus::Granted,
         };
         store.move_access(AccessEvent::StatusRead(status), cx);
+        if store.source.is_mac() {
+            store.watch_calendar_changes(cx);
+            store.poll_google(cx);
+        }
+        // Google accounts are read whether or not the Mac's calendars can be.
+        store.read_everything(cx);
         store.tick_clock(cx);
         store
     }
@@ -156,13 +166,30 @@ impl CalendarStore {
         let Ok(next) = transition_access(self.access, event) else {
             return;
         };
+        let was = self.access;
+        if next == was {
+            return;
+        }
         self.access = next;
-        if next == Access::Granted {
-            self.watch_calendar_changes(cx);
-            self.poll_google(cx);
+        // The launch read comes after this; later, access turned on or off
+        // changes what's read.
+        let is_granted = next == Access::Granted;
+        if was != Access::Checking && (was == Access::Granted) != is_granted {
+            if is_granted && self.source.is_mac() {
+                calenbear_eventkit::reset_store();
+            }
             self.read_everything(cx);
         }
         cx.notify();
+    }
+
+    /// Reads macOS's answer again, for access changed in System Settings
+    /// while Calenbear wasn't in front.
+    pub fn recheck_access(&mut self, cx: &mut Context<Self>) {
+        if self.source.is_mac() {
+            let status = calenbear_eventkit::read_access_status();
+            self.move_access(AccessEvent::StatusRead(status), cx);
+        }
     }
 
     pub fn ask_for_access(&mut self, cx: &mut Context<Self>) {
@@ -195,11 +222,9 @@ impl CalendarStore {
     }
 
     /// Reads everything again whenever the calendar store changes (a sync,
-    /// an edit in another app), once per burst of changes.
+    /// an edit in another app), once per burst of changes. Called once: with
+    /// no access yet, nothing changes until there is.
     fn watch_calendar_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.source.is_mac() {
-            return;
-        }
         let (changed_tx, mut changed_rx) = mpsc::unbounded::<()>();
         calenbear_eventkit::watch_changes(move || {
             let _ = changed_tx.unbounded_send(());
@@ -222,9 +247,6 @@ impl CalendarStore {
     /// Reads everything again every so often while Google accounts are
     /// signed in.
     fn poll_google(&mut self, cx: &mut Context<Self>) {
-        if !self.source.is_mac() {
-            return;
-        }
         let task = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(GOOGLE_POLL).await;
             let alive = this.update(cx, |this, cx| {
@@ -239,43 +261,32 @@ impl CalendarStore {
         self.background_tasks.push(task);
     }
 
+    /// Reads the calendars, then every month a panel shows: Google's
+    /// calendars have to be known before their events can be read.
     fn read_everything(&mut self, cx: &mut Context<Self>) {
-        self.read_calendars(cx);
-        let wanted: Vec<MonthKey> = self.wanted.iter().copied().collect();
-        for month in wanted {
-            self.read_month(month, cx);
-        }
-    }
-
-    fn read_calendars(&mut self, cx: &mut Context<Self>) {
         let source = self.source.clone();
+        let store_access = self.access == Access::Granted;
         let task = cx.spawn(async move |this, cx| {
             let read = cx
                 .background_executor()
-                .spawn(async move { source.list_calendars() })
+                .spawn(async move { source.list_calendars(store_access) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // A failed read keeps the list it had; the months say why.
-                let Ok(read) = read else { return };
-                let mut calendars = read.calendars;
-                calendars.sort_by(|a, b| (&a.account, &a.title).cmp(&(&b.account, &b.title)));
-                let had_new = calendars
-                    .iter()
-                    .any(|c| !this.settings.seen_calendar_ids.contains(&c.id));
-                if this
-                    .settings
-                    .note_new_calendars(&calendars, &read.took_over)
-                {
-                    this.settings.save();
-                }
-                // Months read before Google's calendars were known lack them.
-                if had_new {
-                    let wanted: Vec<MonthKey> = this.wanted.iter().copied().collect();
-                    for month in wanted {
-                        this.read_month(month, cx);
+                if let Ok(read) = read {
+                    let mut calendars = read.calendars;
+                    calendars.sort_by(|a, b| (&a.account, &a.title).cmp(&(&b.account, &b.title)));
+                    if this
+                        .settings
+                        .note_new_calendars(&calendars, &read.took_over)
+                    {
+                        this.settings.save();
                     }
+                    this.calendars = calendars;
                 }
-                this.calendars = calendars;
+                for month in this.list_wanted_months() {
+                    this.read_month(month, cx);
+                }
                 cx.notify();
             });
         });
@@ -294,10 +305,11 @@ impl CalendarStore {
         let (starts_at, ends_at) = find_month_bounds(month);
         let source = self.source.clone();
         let hidden = self.settings.hidden_calendar_ids.clone();
+        let store_access = self.access == Access::Granted;
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { source.list_events(starts_at, ends_at, &hidden) })
+                .spawn(async move { source.list_events(starts_at, ends_at, &hidden, store_access) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let finished = transition_month(
@@ -317,14 +329,29 @@ impl CalendarStore {
         cx.notify();
     }
 
-    /// Makes sure the months covering `starts_at..ends_at` are read. Panels
-    /// call this whenever the dates they show change.
-    pub fn want_dates(&mut self, starts_at: i64, ends_at: i64, cx: &mut Context<Self>) {
-        for month in list_months_between(starts_at, ends_at) {
-            if self.wanted.insert(month) && self.access == Access::Granted {
-                self.read_month(month, cx);
-            }
+    /// Makes sure the months covering `starts_at..ends_at` are read, for
+    /// the panel `viewer`, in place of what it showed before. Panels call
+    /// this whenever the dates they show change.
+    pub fn want_dates(
+        &mut self,
+        viewer: EntityId,
+        starts_at: i64,
+        ends_at: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.list_wanted_months();
+        let months = list_months_between(starts_at, ends_at)
+            .into_iter()
+            .collect();
+        self.viewers.insert(viewer, months);
+        for month in self.list_wanted_months().difference(&before) {
+            self.read_month(*month, cx);
         }
+    }
+
+    /// Every month some panel shows.
+    fn list_wanted_months(&self) -> BTreeSet<MonthKey> {
+        self.viewers.values().flatten().copied().collect()
     }
 
     /// The events to show between `starts_at` and `ends_at`, from shown
@@ -402,8 +429,8 @@ impl CalendarStore {
         &self.google_sign_in
     }
 
-    /// What last went wrong reading each Google account.
-    pub fn google_problems(&self) -> Vec<(String, String)> {
+    /// What's wrong reading each Google account.
+    pub fn google_problems(&self) -> Vec<(String, AccountProblem)> {
         match &self.source {
             Source::Mac(mac) => mac.problems(),
             Source::Demo => Vec::new(),
@@ -414,76 +441,113 @@ impl CalendarStore {
         &self.answering
     }
 
-    /// Whether `event` can be answered from here: an invite in a Google
-    /// account (or demo data, where answers stay in memory).
+    /// Whether `event` can be answered from here: an invite to you with a
+    /// copy that can be answered (from Google, on your own calendar; or demo
+    /// data, where answers stay in memory).
     pub fn can_answer(&self, event: &MergedEvent) -> bool {
-        event.participation != Participation::NotInvited
-            && match &self.source {
-                Source::Mac(_) => event.copy_ids.iter().any(|id| {
-                    self.settings
-                        .google_accounts
-                        .iter()
-                        .any(|email| calenbear_google::is_from_account(email, id))
-                }),
-                Source::Demo => true,
-            }
+        event.participation != Participation::NotInvited && !event.answer_ids.is_empty()
     }
 
-    /// Opens Google's sign-in page in the browser, and adds the account once
-    /// it comes back.
     /// Labels of the places a Google account can be signed in from
-    /// ("Personal", "Convex"), one sign-in button each.
-    pub fn google_clients(&self) -> &[String] {
+    /// ("Personal", "Convex"), one sign-in button each, or why there are
+    /// none.
+    pub fn google_clients(&self) -> &Result<Vec<String>, ClientFileProblem> {
         &self.google_clients
     }
 
-    pub fn sign_in_to_google(&mut self, client: usize, cx: &mut Context<Self>) {
+    fn move_sign_in(&mut self, event: SignInEvent, cx: &mut Context<Self>) -> bool {
+        let Ok(next) = transition_sign_in(self.google_sign_in.clone(), event) else {
+            return false;
+        };
+        self.google_sign_in = next;
+        cx.notify();
+        true
+    }
+
+    /// Opens Google's sign-in page in the browser, with the client of
+    /// `google_clients` at `client`, suggesting `hint` as the address, and
+    /// adds the account once it comes back.
+    pub fn sign_in_to_google(&mut self, client: usize, hint: Option<&str>, cx: &mut Context<Self>) {
         let Source::Mac(mac) = self.source.clone() else {
             return;
         };
-        if self.google_sign_in == GoogleSignIn::Waiting {
+        if matches!(self.google_sign_in, GoogleSignIn::Waiting { .. }) {
             return;
         }
-        let Some(client) = crate::source::load_clients().into_iter().nth(client) else {
-            self.google_sign_in = GoogleSignIn::Failed(
-                "Google sign-in isn't set up: there's no google-client.json".into(),
-            );
-            cx.notify();
-            return;
-        };
-        let pending = match calenbear_google::start_sign_in(&client, None) {
-            Ok(pending) => pending,
-            Err(reason) => {
-                self.google_sign_in = GoogleSignIn::Failed(reason);
-                cx.notify();
+        let client = match crate::source::load_clients() {
+            Ok(clients) => clients.into_iter().nth(client),
+            Err(problem) => {
+                let reason = format!("Google sign-in isn't set up: {problem}");
+                self.move_sign_in(SignInEvent::StartFailed(reason), cx);
                 return;
             }
         };
+        let Some(client) = client else {
+            let reason = "that client isn't in google-client.json any more".to_string();
+            self.move_sign_in(SignInEvent::StartFailed(reason), cx);
+            return;
+        };
+        let pending = match calenbear_google::start_sign_in(&client, hint) {
+            Ok(pending) => pending,
+            Err(reason) => {
+                self.move_sign_in(SignInEvent::StartFailed(reason), cx);
+                return;
+            }
+        };
+        self.next_sign_in_attempt += 1;
+        let attempt = self.next_sign_in_attempt;
+        if !self.move_sign_in(SignInEvent::Started { attempt }, cx) {
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.sign_in_cancelled = cancelled.clone();
         cx.open_url(&pending.url);
-        self.google_sign_in = GoogleSignIn::Waiting;
-        cx.notify();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { pending.finish(SIGN_IN_WAIT) })
+                .spawn(async move { pending.finish(SIGN_IN_WAIT, &cancelled) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(email) => {
-                        this.google_sign_in = GoogleSignIn::Idle;
-                        if !this.settings.google_accounts.contains(&email) {
-                            this.settings.google_accounts.push(email);
-                            this.settings.save();
-                        }
-                        mac.sign_in_accounts(&this.settings.google_accounts);
-                        this.read_everything(cx);
-                    }
-                    Err(reason) => this.google_sign_in = GoogleSignIn::Failed(reason),
+                let email = result.as_ref().ok().cloned();
+                if !this.move_sign_in(SignInEvent::Finished { attempt, result }, cx) {
+                    return;
                 }
-                cx.notify();
+                if let Some(email) = email {
+                    if !this.settings.google_accounts.contains(&email) {
+                        this.settings.google_accounts.push(email);
+                        this.settings.save();
+                    }
+                    mac.sign_in_accounts(&this.settings.google_accounts);
+                    this.read_everything(cx);
+                }
             });
         });
         self.background_tasks.push(task);
+    }
+
+    /// Signs `email` in again (its sign-in lapsed, or isn't on this Mac),
+    /// with the client it signed in with before if that's known.
+    pub fn sign_in_again(&mut self, email: &str, cx: &mut Context<Self>) {
+        let Source::Mac(mac) = &self.source else {
+            return;
+        };
+        let client_id = mac.find_client_id(email);
+        let index = crate::source::load_clients()
+            .ok()
+            .and_then(|clients| {
+                clients
+                    .iter()
+                    .position(|c| Some(&c.client_id) == client_id.as_ref())
+            })
+            .unwrap_or(0);
+        self.sign_in_to_google(index, Some(email), cx);
+    }
+
+    /// Stops waiting for the browser.
+    pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.move_sign_in(SignInEvent::CancelClicked, cx) {
+            self.sign_in_cancelled.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn sign_out_of_google(&mut self, email: &str, cx: &mut Context<Self>) {
@@ -498,14 +562,16 @@ impl CalendarStore {
         cx.notify();
     }
 
-    /// Answers the picked invite (every copy of it in a Google account).
-    /// Shows the answer straight away, and puts it back if Google says no.
+    /// Answers the picked invite: every copy of it that can be answered
+    /// (`MergedEvent::answer_ids`), each whatever the others do. Shows the
+    /// answer straight away on those copies, and puts it back on any Google
+    /// refused.
     pub fn answer(&mut self, event: &MergedEvent, choice: AnswerChoice, cx: &mut Context<Self>) {
         if matches!(self.answering, Answering::Sending { .. }) {
             return;
         }
         let event_id = event.shown.id.clone();
-        let copy_ids = event.copy_ids.clone();
+        let copy_ids = event.answer_ids.clone();
         let before: Vec<(String, Participation)> =
             self.set_participation(&copy_ids, choice.to_participation());
         self.answering = Answering::Sending {
@@ -516,29 +582,31 @@ impl CalendarStore {
         cx.notify();
         let source = self.source.clone();
         let task = cx.spawn(async move |this, cx| {
-            let result = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     match &source {
-                        Source::Mac(mac) => mac.answer(&copy_ids, choice.to_google()).map(|_| ()),
-                        Source::Demo => Ok(()),
+                        Source::Mac(mac) => mac.answer(&copy_ids, choice.to_google()),
+                        Source::Demo => AnswerOutcome {
+                            answered: copy_ids,
+                            failed: Vec::new(),
+                        },
                     }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.answering = Answering::Idle;
-                        if this.source.is_mac() {
-                            this.read_everything(cx);
-                        }
+                // Only the copies that weren't answered go back.
+                for (id, participation) in before {
+                    if outcome.failed.iter().any(|(failed, _)| *failed == id) {
+                        this.set_participation(&[id], participation);
                     }
-                    Err(reason) => {
-                        for (id, participation) in before {
-                            this.set_participation(&[id], participation);
-                        }
-                        this.answering = Answering::Failed { event_id, reason };
-                    }
+                }
+                this.answering = match outcome.describe_failure() {
+                    Some(reason) => Answering::Failed { event_id, reason },
+                    None => Answering::Idle,
+                };
+                if this.source.is_mac() {
+                    this.read_everything(cx);
                 }
                 this.refresh_picked();
                 cx.notify();

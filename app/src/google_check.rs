@@ -13,7 +13,10 @@
 //! never a title (see CLAUDE.md).
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use calenbear_core::{get_local_midnight, list_visible_events};
@@ -35,14 +38,14 @@ pub fn sign_in(out: &Path) {
 fn run_sign_in(out: &Path) -> Result<String, String> {
     // CALENBEAR_GOOGLE_CLIENT picks a client by its label; else the first.
     let label = std::env::var("CALENBEAR_GOOGLE_CLIENT").ok();
-    let clients = load_clients();
+    let clients = load_clients().map_err(|problem| problem.to_string())?;
     let client = clients
         .iter()
         .find(|c| label.is_none() || c.label == label)
         .ok_or("no such client in google-client.json")?;
     let pending = calenbear_google::start_sign_in(client, None)?;
-    std::fs::write(out.with_extension("url"), &pending.url).map_err(|e| e.to_string())?;
-    let email = pending.finish(Duration::from_secs(600))?;
+    write_private(&out.with_extension("url"), &pending.url).map_err(|e| e.to_string())?;
+    let email = pending.finish(Duration::from_secs(600), &AtomicBool::new(false))?;
     let mut settings = Settings::load();
     if !settings.google_accounts.contains(&email) {
         settings.google_accounts.push(email.clone());
@@ -51,16 +54,33 @@ fn run_sign_in(out: &Path) -> Result<String, String> {
     Ok(email)
 }
 
+/// Writes `text` to `path` readable by you alone: the sign-in page's
+/// address carries its one-off state.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// Whether the Mac's calendars can be read, as the window would.
+fn has_store_access() -> bool {
+    calenbear_eventkit::read_access_status() == calenbear_eventkit::AccessStatus::Granted
+}
+
 pub fn check(out: &Path) {
     let _ = std::fs::write(out, build_report().to_string());
 }
 
 fn build_report() -> Value {
     let settings = Settings::load();
-    let clients = load_clients();
-    if clients.is_empty() {
-        return json!({ "error": "no google-client.json" });
-    }
+    let clients = match load_clients() {
+        Ok(clients) => clients,
+        Err(problem) => return json!({ "error": problem.to_string() }),
+    };
     let today = Local::now().date_naive().with_day(1).unwrap_or_default();
     let months: Vec<(i64, i64)> = (0..2)
         .filter_map(|n| {
@@ -198,16 +218,26 @@ fn build_report() -> Value {
     }
     // The whole source as the window reads it: Google plus the rest of the Mac.
     let source = Source::from_env(&settings.google_accounts);
-    let read = source.list_calendars();
+    let read = source.list_calendars(has_store_access());
     let mut whole = BTreeMap::new();
     if let Ok(read) = &read {
         whole.insert("calendars", json!(read.calendars.len()));
         whole.insert("took_over_from_the_mac", json!(read.took_over.len()));
     }
     if let Some(&(starts_at, ends_at)) = months.first() {
-        match source.list_events(starts_at, ends_at, &settings.hidden_calendar_ids) {
-            Ok(events) => {
-                let shown: Vec<_> = events
+        match source.list_events(
+            starts_at,
+            ends_at,
+            &settings.hidden_calendar_ids,
+            has_store_access(),
+        ) {
+            Ok(read) => {
+                whole.insert(
+                    "this_month_calendars_unread",
+                    json!(read.unread_calendar_ids.len()),
+                );
+                let shown: Vec<_> = read
+                    .events
                     .into_iter()
                     .filter(|e| !settings.hidden_calendar_ids.contains(&e.calendar_id))
                     .collect();
@@ -239,7 +269,7 @@ fn build_report() -> Value {
 /// `CALENBEAR_GOOGLE_ANSWER_TEST=<file>`, with `CALENBEAR_GOOGLE_ANSWER_UID`
 /// (an invite's iCalendar UID, of a test invite made for this) and
 /// `CALENBEAR_GOOGLE_ANSWER` (yes, maybe or no): answers it as the Details
-/// buttons do, every copy in a Google account, then reads it back and
+/// buttons do, every copy that can be answered, then reads it back and
 /// writes each copy's answer.
 pub fn answer_test(out: &Path) {
     let _ = std::fs::write(out, run_answer_test().to_string());
@@ -265,9 +295,15 @@ fn run_answer_test() -> Value {
     let source = Source::Mac(mac.clone());
     let now = chrono::Utc::now().timestamp();
     let read = |source: &Source| -> Result<Vec<calenbear_core::CalendarEvent>, String> {
-        source.list_calendars()?;
+        source.list_calendars(has_store_access())?;
         Ok(source
-            .list_events(now - 86_400, now + 30 * 86_400, &Default::default())?
+            .list_events(
+                now - 86_400,
+                now + 30 * 86_400,
+                &Default::default(),
+                has_store_access(),
+            )?
+            .events
             .into_iter()
             .filter(|e| e.invite_uid.as_deref() == Some(uid.as_str()))
             .collect())
@@ -287,7 +323,7 @@ fn run_answer_test() -> Value {
     else {
         return json!({ "error": "no event with that UID in the next 30 days" });
     };
-    let answered = mac.answer(&merged.copy_ids, answer);
+    let outcome = mac.answer(&merged.answer_ids, answer);
     let after = read(&source).unwrap_or_default();
     let copies = |events: &[calenbear_core::CalendarEvent]| -> Vec<Value> {
         events
@@ -297,7 +333,8 @@ fn run_answer_test() -> Value {
     };
     json!({
         "copies_before": copies(&before),
-        "answered": answered,
+        "answered": outcome.answered.len(),
+        "failed": outcome.failed.iter().map(|(_, reason)| reason).collect::<Vec<_>>(),
         "copies_after": copies(&after),
     })
 }
@@ -306,7 +343,8 @@ fn run_answer_test() -> Value {
 /// iCalendar UID of a test event of your own, made for this): edits it as
 /// the Details form does (a word added to the title, a place, half an hour
 /// later), reads it back, then checks a second save from the stale read is
-/// refused. Writes what happened, never the event's text.
+/// refused. Refuses an event with guests, who'd be emailed. Writes what
+/// happened, never the event's text.
 pub fn edit_test(out: &Path) {
     let _ = std::fs::write(out, run_edit_test().to_string());
 }
@@ -323,9 +361,15 @@ fn run_edit_test() -> Value {
     let source = Source::Mac(mac.clone());
     let now = chrono::Utc::now().timestamp();
     let find = |source: &Source| -> Result<Option<calenbear_core::MergedEvent>, String> {
-        source.list_calendars()?;
+        source.list_calendars(has_store_access())?;
         let found: Vec<_> = source
-            .list_events(now - 86_400, now + 30 * 86_400, &Default::default())?
+            .list_events(
+                now - 86_400,
+                now + 30 * 86_400,
+                &Default::default(),
+                has_store_access(),
+            )?
+            .events
             .into_iter()
             .filter(|e| e.invite_uid.as_deref() == Some(uid.as_str()))
             .collect();
@@ -341,10 +385,16 @@ fn run_edit_test() -> Value {
     let Some(copy_id) = merged.editable_id.clone() else {
         return json!({ "editable": false, "copies": merged.copy_ids.len() });
     };
+    if merged.shown.guests.iter().any(|g| !g.is_me) {
+        return json!({ "error": "it has guests, who'd be emailed: use an event with none" });
+    }
     let was = match mac.read_for_editing(&copy_id) {
         Ok(was) => was,
         Err(error) => return json!({ "editable": true, "read": error }),
     };
+    if was.has_guests {
+        return json!({ "error": "it has guests, who'd be emailed: use an event with none" });
+    }
     let edited = calenbear_core::EventDraft {
         title: format!("{}{MARK}", was.draft.title),
         place: "Calenbear test place".into(),

@@ -30,15 +30,24 @@ impl EditableEvent {
     }
 }
 
-pub(crate) fn to_editable(event: &Value) -> Option<EditableEvent> {
+/// `event` as Google sent it, read by the account `email`.
+pub(crate) fn to_editable(event: &Value, email: &str) -> Option<EditableEvent> {
     let (starts_at, all_day) = read_time(&event["start"])?;
     let (ends_at, _) = read_time(&event["end"])?;
     let text = |key: &str| event[key].as_str().unwrap_or_default().to_string();
-    let has_guests = event["attendees"].as_array().is_some_and(|guests| {
-        guests
-            .iter()
-            .any(|g| g["self"].as_bool() != Some(true) && g["resource"].as_bool() != Some(true))
-    });
+    let is_you = |guest: &Value| {
+        guest["self"].as_bool() == Some(true)
+            || guest["email"]
+                .as_str()
+                .is_some_and(|address| address.eq_ignore_ascii_case(email))
+    };
+    // A guest list too long for Google to send has guests, whoever's in it.
+    let has_guests = event["attendeesOmitted"].as_bool() == Some(true)
+        || event["attendees"].as_array().is_some_and(|guests| {
+            guests
+                .iter()
+                .any(|g| !is_you(g) && g["resource"].as_bool() != Some(true))
+        });
     Some(EditableEvent {
         draft: EventDraft {
             title: text("summary"),
@@ -95,6 +104,8 @@ mod tests {
     use super::*;
     use chrono::FixedOffset;
 
+    const ME: &str = "me@x.example";
+
     fn perth() -> FixedOffset {
         FixedOffset::east_opt(8 * 3600).unwrap()
     }
@@ -117,7 +128,7 @@ mod tests {
 
     #[test]
     fn an_event_reads_into_the_form() {
-        let editable = to_editable(&event()).unwrap();
+        let editable = to_editable(&event(), ME).unwrap();
         assert_eq!(editable.draft.title, "Squash");
         assert_eq!(editable.draft.notes, "Bring racquet (https://x.example/r)");
         assert_eq!(editable.draft.ends_at - editable.draft.starts_at, 3600);
@@ -126,8 +137,17 @@ mod tests {
     }
 
     #[test]
+    fn an_event_whose_guests_google_left_out_has_guests() {
+        let mut big = event();
+        big["attendees"] = json!([{"email": ME, "self": true}]);
+        assert!(!to_editable(&big, ME).unwrap().has_guests);
+        big["attendeesOmitted"] = json!(true);
+        assert!(to_editable(&big, ME).unwrap().has_guests);
+    }
+
+    #[test]
     fn only_what_changed_is_sent() {
-        let was = to_editable(&event()).unwrap();
+        let was = to_editable(&event(), ME).unwrap();
         assert_eq!(to_changes(&was, &was.draft, &perth()), None);
         let now = EventDraft {
             title: "Squash with Sam ".into(),
@@ -151,7 +171,7 @@ mod tests {
         whole_day["start"] = json!({"date": "2026-12-21"});
         whole_day["end"] = json!({"date": "2026-12-22"});
         // The draft's midnights are local; the test reads them in Perth.
-        let was = to_editable(&whole_day).unwrap();
+        let was = to_editable(&whole_day, ME).unwrap();
         let day = 24 * 3600;
         let starts = perth()
             .with_ymd_and_hms(2026, 12, 24, 0, 0, 0)

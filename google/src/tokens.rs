@@ -24,12 +24,43 @@ pub struct ClientFile {
     pub client_secret: String,
 }
 
+/// Why google-client.json gave no clients.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientFileProblem {
+    /// There's no file: Google sign-in isn't set up.
+    Missing,
+    /// It's there but isn't what it should be. Says where, never what the
+    /// file holds.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for ClientFileProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientFileProblem::Missing => write!(f, "there's no google-client.json"),
+            ClientFileProblem::Unreadable(why) => write!(f, "google-client.json {why}"),
+        }
+    }
+}
+
 impl ClientFile {
     /// From `path`: `{"clients": [{"label", "client_id", "client_secret"}]}`,
     /// one client on its own, or the JSON Google's console downloads
-    /// (`{"installed": {...}}`). Empty when there's no file yet, so Google
-    /// sign-in isn't set up.
-    pub fn load_all(path: &Path) -> Vec<Self> {
+    /// (`{"installed": {...}}`).
+    pub fn load_all(path: &Path) -> Result<Vec<Self>, ClientFileProblem> {
+        match std::fs::read(path) {
+            Ok(bytes) => Self::parse_all(&bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(ClientFileProblem::Missing)
+            }
+            Err(error) => Err(ClientFileProblem::Unreadable(format!(
+                "can't be read: {}",
+                error.kind()
+            ))),
+        }
+    }
+
+    fn parse_all(bytes: &[u8]) -> Result<Vec<Self>, ClientFileProblem> {
         #[derive(Deserialize)]
         struct Downloaded {
             installed: ClientFile,
@@ -38,14 +69,27 @@ impl ClientFile {
         struct Several {
             clients: Vec<ClientFile>,
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            return Vec::new();
-        };
-        serde_json::from_slice::<Several>(&bytes)
+        let clients = serde_json::from_slice::<Several>(bytes)
             .map(|s| s.clients)
-            .or_else(|_| serde_json::from_slice::<Downloaded>(&bytes).map(|d| vec![d.installed]))
-            .or_else(|_| serde_json::from_slice::<ClientFile>(&bytes).map(|c| vec![c]))
-            .unwrap_or_default()
+            .or_else(|_| serde_json::from_slice::<Downloaded>(bytes).map(|d| vec![d.installed]))
+            .or_else(|_| serde_json::from_slice::<ClientFile>(bytes).map(|c| vec![c]))
+            .map_err(|error| {
+                // serde's message can quote the file; its line and kind can't.
+                ClientFileProblem::Unreadable(match error.classify() {
+                    serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+                        format!(
+                            "isn't valid JSON (line {}, column {})",
+                            error.line(),
+                            error.column()
+                        )
+                    }
+                    _ => "has no client_id and client_secret".to_string(),
+                })
+            })?;
+        if clients.is_empty() {
+            return Err(ClientFileProblem::Unreadable("lists no clients".into()));
+        }
+        Ok(clients)
     }
 }
 
@@ -80,5 +124,44 @@ pub(crate) fn save_sign_in(email: &str, saved: &SavedSignIn) -> Result<(), Strin
 pub fn forget_account(email: &str) {
     if let Ok(entry) = keyring::Entry::new(KEYCHAIN_SERVICE, email) {
         let _ = entry.delete_credential();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_shape_of_client_file_is_read() {
+        let one = br#"{"client_id": "a", "client_secret": "b"}"#;
+        assert_eq!(ClientFile::parse_all(one).unwrap().len(), 1);
+        let downloaded = br#"{"installed": {"client_id": "a", "client_secret": "b"}}"#;
+        assert_eq!(ClientFile::parse_all(downloaded).unwrap()[0].client_id, "a");
+        let several =
+            br#"{"clients": [{"label": "Personal", "client_id": "a", "client_secret": "b"},
+            {"label": "Work", "client_id": "c", "client_secret": "d"}]}"#;
+        assert_eq!(ClientFile::parse_all(several).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_broken_client_file_says_so_without_quoting_it() {
+        let broken = ClientFile::parse_all(b"{\"client_id\": \"abc\",").unwrap_err();
+        assert!(
+            matches!(&broken, ClientFileProblem::Unreadable(why) if why.starts_with("isn't valid JSON"))
+        );
+        let wrong = ClientFile::parse_all(br#"{"client_id": "secret-ish"}"#).unwrap_err();
+        assert_eq!(
+            wrong,
+            ClientFileProblem::Unreadable("has no client_id and client_secret".into())
+        );
+        assert!(!wrong.to_string().contains("secret-ish"));
+        assert_eq!(
+            ClientFile::parse_all(br#"{"clients": []}"#).unwrap_err(),
+            ClientFileProblem::Unreadable("lists no clients".into())
+        );
+        assert_eq!(
+            ClientFile::load_all(Path::new("/nonexistent/google-client.json")).unwrap_err(),
+            ClientFileProblem::Missing
+        );
     }
 }

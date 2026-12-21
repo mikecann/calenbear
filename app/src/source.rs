@@ -6,13 +6,20 @@
 //! sees your real events, agents included.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use calenbear_core::{CalendarEvent, CalendarInfo, EventDraft};
-use calenbear_google::{Answer, ClientFile, EditableEvent, GoogleAccount, GoogleError};
+use calenbear_core::{AccountKind, CalendarEvent, CalendarInfo, EventDraft};
+use calenbear_google::{
+    Answer, ClientFile, ClientFileProblem, EditableEvent, GoogleAccount, GoogleError,
+};
 
 use crate::demo;
 use crate::settings::find_settings_folder;
+
+/// The most Google calendars read at once for one read of the calendars or
+/// a month, so a poll doesn't start a thread per calendar per month.
+const GOOGLE_READS_AT_ONCE: usize = 4;
 
 #[derive(Clone)]
 pub enum Source {
@@ -27,13 +34,65 @@ pub struct CalendarRead {
     pub took_over: Vec<(String, String)>,
 }
 
+/// One read of events. A Google calendar that couldn't be read is named
+/// rather than failing the read, so one account's trouble doesn't blank the
+/// rest, and what was read of it last time can stay.
+#[derive(Debug, Default)]
+pub struct EventRead {
+    pub events: Vec<CalendarEvent>,
+    /// Calendars whose events this read lacks because reading them failed.
+    pub unread_calendar_ids: BTreeSet<String>,
+}
+
+/// What's wrong reading one Google account, as the sidebar shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountProblem {
+    pub message: String,
+    /// Its sign-in has to be done again.
+    pub signed_out: bool,
+}
+
+/// What a problem is with, so it's cleared only when that reads again.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ProblemScope {
+    /// The keychain had no sign-in for it.
+    SignIn,
+    CalendarList,
+    Calendar(String),
+}
+
+/// How answering an invite's copies went: each is answered on its own, so
+/// one failing doesn't undo the others.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AnswerOutcome {
+    pub answered: Vec<String>,
+    /// Copies that weren't answered, and why.
+    pub failed: Vec<(String, String)>,
+}
+
+impl AnswerOutcome {
+    /// What to tell you when some or all copies weren't answered.
+    pub fn describe_failure(&self) -> Option<String> {
+        let (_, first) = self.failed.first()?;
+        if self.answered.is_empty() {
+            return Some(first.clone());
+        }
+        let total = self.answered.len() + self.failed.len();
+        Some(format!(
+            "{} of {total} copies weren't answered: {first}",
+            self.failed.len()
+        ))
+    }
+}
+
 #[derive(Default)]
 pub struct MacSource {
     accounts: Mutex<Vec<Arc<GoogleAccount>>>,
     /// Each account's calendars as last read, for reading their events.
     google_calendars: Mutex<BTreeMap<String, Vec<CalendarInfo>>>,
-    /// What last went wrong with each account, cleared when it works again.
-    problems: Mutex<BTreeMap<String, String>>,
+    /// What's wrong with each account, by what failed, each cleared when
+    /// that reads again.
+    problems: Mutex<BTreeMap<String, BTreeMap<ProblemScope, AccountProblem>>>,
 }
 
 /// Where the Google sign-in's OAuth client lives (see `ClientFile`).
@@ -43,10 +102,8 @@ pub fn client_file_path() -> Option<std::path::PathBuf> {
 
 /// The OAuth clients to sign in with: one per Google Cloud project
 /// (personal, and Convex's, whose Workspace only takes its own apps).
-pub fn load_clients() -> Vec<ClientFile> {
-    client_file_path()
-        .map(|path| ClientFile::load_all(&path))
-        .unwrap_or_default()
+pub fn load_clients() -> Result<Vec<ClientFile>, ClientFileProblem> {
+    ClientFile::load_all(&client_file_path().ok_or(ClientFileProblem::Missing)?)
 }
 
 impl Source {
@@ -65,9 +122,11 @@ impl Source {
         matches!(self, Source::Mac(_))
     }
 
-    pub fn list_calendars(&self) -> Result<CalendarRead, String> {
+    /// Every calendar: Google's, and the Mac store's when `store_access`
+    /// (Calenbear may read it).
+    pub fn list_calendars(&self, store_access: bool) -> Result<CalendarRead, String> {
         match self {
-            Source::Mac(mac) => mac.list_calendars(),
+            Source::Mac(mac) => mac.list_calendars(store_access),
             Source::Demo => Ok(CalendarRead {
                 calendars: demo::list_demo_calendars(),
                 took_over: Vec::new(),
@@ -76,40 +135,65 @@ impl Source {
     }
 
     /// Events in `[starts_at, ends_at)`. Google calendars in `hidden` aren't
-    /// asked for.
+    /// asked for; the Mac store is read only when `store_access`. Fails only
+    /// when the Mac store can't be read.
     pub fn list_events(
         &self,
         starts_at: i64,
         ends_at: i64,
         hidden: &BTreeSet<String>,
-    ) -> Result<Vec<CalendarEvent>, String> {
+        store_access: bool,
+    ) -> Result<EventRead, String> {
         match self {
-            Source::Mac(mac) => mac.list_events(starts_at, ends_at, hidden),
-            Source::Demo => Ok(demo::list_demo_events(starts_at, ends_at)),
+            Source::Mac(mac) => mac.list_events(starts_at, ends_at, hidden, store_access),
+            Source::Demo => Ok(EventRead {
+                events: demo::list_demo_events(starts_at, ends_at),
+                unread_calendar_ids: BTreeSet::new(),
+            }),
         }
     }
 }
 
 impl MacSource {
     /// Loads these accounts' sign-ins from the keychain, replacing any
-    /// signed in before.
+    /// signed in before. One with no sign-in there is noted as signed out,
+    /// so it still shows, with a way to sign in again.
     pub fn sign_in_accounts(&self, emails: &[String]) {
-        let clients = load_clients();
-        let loaded: Vec<Arc<GoogleAccount>> = emails
-            .iter()
-            .filter_map(|email| GoogleAccount::load(&clients, email))
-            .map(Arc::new)
-            .collect();
+        let clients = load_clients().unwrap_or_default();
+        let mut loaded = Vec::new();
+        for email in emails {
+            let account = GoogleAccount::load(&clients, email);
+            let result = match &account {
+                Some(_) => Ok(()),
+                None => Err(AccountProblem {
+                    message: "not signed in on this Mac".into(),
+                    signed_out: true,
+                }),
+            };
+            self.note_problem(email, ProblemScope::SignIn, result);
+            loaded.extend(account.map(Arc::new));
+        }
         if let Ok(mut accounts) = self.accounts.lock() {
             *accounts = loaded;
         }
         if let Ok(mut calendars) = self.google_calendars.lock() {
             calendars.retain(|email, _| emails.contains(email));
         }
+        if let Ok(mut problems) = self.problems.lock() {
+            problems.retain(|email, _| emails.contains(email));
+        }
     }
 
     fn accounts(&self) -> Vec<Arc<GoogleAccount>> {
         self.accounts.lock().map(|a| a.clone()).unwrap_or_default()
+    }
+
+    /// The OAuth client `email` signed in with, to sign in with again.
+    pub fn find_client_id(&self, email: &str) -> Option<String> {
+        self.accounts()
+            .iter()
+            .find(|account| account.email == email)
+            .map(|account| account.client_id().to_string())
     }
 
     /// The Mac store's calendars for the accounts read from Google, which
@@ -132,37 +216,93 @@ impl MacSource {
             .collect()
     }
 
-    pub fn problems(&self) -> Vec<(String, String)> {
-        self.problems
-            .lock()
-            .map(|p| p.iter().map(|(a, b)| (a.clone(), b.clone())).collect())
-            .unwrap_or_default()
+    /// One problem per account with any: a lapsed sign-in first, as signing
+    /// in again fixes the rest.
+    pub fn problems(&self) -> Vec<(String, AccountProblem)> {
+        let Ok(problems) = self.problems.lock() else {
+            return Vec::new();
+        };
+        problems
+            .iter()
+            .filter_map(|(email, scopes)| {
+                let problem = scopes
+                    .values()
+                    .find(|p| p.signed_out)
+                    .or_else(|| scopes.values().next())?;
+                Some((email.clone(), problem.clone()))
+            })
+            .collect()
     }
 
-    fn note_result<T>(&self, email: &str, result: &Result<T, GoogleError>) {
-        if let Ok(mut problems) = self.problems.lock() {
-            match result {
-                Ok(_) => problems.remove(email),
-                Err(error) => problems.insert(email.to_string(), error.to_string()),
-            };
+    fn note_problem(&self, email: &str, scope: ProblemScope, result: Result<(), AccountProblem>) {
+        let Ok(mut problems) = self.problems.lock() else {
+            return;
+        };
+        let scopes = problems.entry(email.to_string()).or_default();
+        match result {
+            Ok(()) => {
+                scopes.remove(&scope);
+            }
+            Err(problem) => {
+                scopes.insert(scope, problem);
+            }
+        }
+        if scopes.is_empty() {
+            problems.remove(email);
         }
     }
 
-    fn list_calendars(&self) -> Result<CalendarRead, String> {
-        let mac = calenbear_eventkit::list_calendars().map_err(|e| e.to_string())?;
+    /// Notes how reading `scope` of `email` went; `what` names it in the
+    /// message (a calendar's title).
+    fn note_result<T>(
+        &self,
+        email: &str,
+        scope: ProblemScope,
+        what: Option<&str>,
+        result: &Result<T, GoogleError>,
+    ) {
+        let problem = match result {
+            Ok(_) => Ok(()),
+            Err(error) => Err(AccountProblem {
+                message: match what {
+                    Some(what) => format!("{what}: {error}"),
+                    None => error.to_string(),
+                },
+                signed_out: matches!(error, GoogleError::SignedOut),
+            }),
+        };
+        self.note_problem(email, scope, problem);
+    }
+
+    /// Forgets problems with calendars no longer read (hidden, or gone), so
+    /// they don't stay up with nothing to clear them.
+    fn forget_problems_outside(&self, read: &[(Arc<GoogleAccount>, CalendarInfo)]) {
+        let Ok(mut problems) = self.problems.lock() else {
+            return;
+        };
+        for scopes in problems.values_mut() {
+            scopes.retain(|scope, _| match scope {
+                ProblemScope::Calendar(id) => read.iter().any(|(_, c)| c.id == *id),
+                ProblemScope::SignIn | ProblemScope::CalendarList => true,
+            });
+        }
+        problems.retain(|_, scopes| !scopes.is_empty());
+    }
+
+    fn list_calendars(&self, store_access: bool) -> Result<CalendarRead, String> {
+        let mac = if store_access {
+            calenbear_eventkit::list_calendars().map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
         let accounts = self.accounts();
-        let read: Vec<(String, Result<Vec<CalendarInfo>, _>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = accounts
-                .iter()
-                .map(|account| {
-                    scope.spawn(move || (account.email.clone(), account.list_calendars()))
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        let read = run_bounded(&accounts, GOOGLE_READS_AT_ONCE, |account| {
+            account.list_calendars()
         });
         let mut google = Vec::new();
-        for (email, result) in read {
-            self.note_result(&email, &result);
+        for (account, result) in accounts.iter().zip(read) {
+            let email = account.email.clone();
+            self.note_result(&email, ProblemScope::CalendarList, None, &result);
             let calendars = match result {
                 Ok(calendars) => {
                     if let Ok(mut cache) = self.google_calendars.lock() {
@@ -225,14 +365,18 @@ impl MacSource {
         starts_at: i64,
         ends_at: i64,
         hidden: &BTreeSet<String>,
-    ) -> Result<Vec<CalendarEvent>, String> {
-        let mut events =
-            calenbear_eventkit::list_events(starts_at, ends_at).map_err(|e| e.to_string())?;
-        if !self.accounts().is_empty() {
-            let mac = calenbear_eventkit::list_calendars().map_err(|e| e.to_string())?;
-            let replaced: HashSet<String> =
-                self.list_replaced(&mac).into_iter().map(|c| c.id).collect();
-            events.retain(|e| !replaced.contains(&e.calendar_id));
+        store_access: bool,
+    ) -> Result<EventRead, String> {
+        let mut events = Vec::new();
+        if store_access {
+            events =
+                calenbear_eventkit::list_events(starts_at, ends_at).map_err(|e| e.to_string())?;
+            if !self.accounts().is_empty() {
+                let mac = calenbear_eventkit::list_calendars().map_err(|e| e.to_string())?;
+                let replaced: HashSet<String> =
+                    self.list_replaced(&mac).into_iter().map(|c| c.id).collect();
+                events.retain(|e| !replaced.contains(&e.calendar_id));
+            }
         }
         let accounts = self.accounts();
         let calendars = self
@@ -251,61 +395,53 @@ impl MacSource {
                     .map(|c| (account.clone(), c.clone()))
             })
             .collect();
-        let read: Vec<(String, Result<Vec<CalendarEvent>, _>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = jobs
-                .iter()
-                .map(|(account, calendar)| {
-                    scope.spawn(move || {
-                        (
-                            account.email.clone(),
-                            account.list_events(calendar, starts_at, ends_at),
-                        )
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        self.forget_problems_outside(&jobs);
+        let read = run_bounded(&jobs, GOOGLE_READS_AT_ONCE, |(account, calendar)| {
+            account.list_events(calendar, starts_at, ends_at)
         });
-        let mut failed = Vec::new();
-        for (email, result) in read {
-            self.note_result(&email, &result);
+        let mut unread_calendar_ids = BTreeSet::new();
+        for ((account, calendar), result) in jobs.iter().zip(read) {
+            self.note_result(
+                &account.email,
+                ProblemScope::Calendar(calendar.id.clone()),
+                Some(&calendar.title),
+                &result,
+            );
             match result {
                 Ok(found) => events.extend(found),
-                // One calendar Google won't list (a free/busy-only share)
-                // is that calendar's problem; no answer at all is the month's.
-                Err(error @ (GoogleError::Network(_) | GoogleError::SignedOut)) => {
-                    failed.push(format!("{email}: {error}"))
-                }
-                Err(_) => {}
-            }
-        }
-        // Half a month is worse than the month as it was: keep it.
-        if let Some(first) = failed.first() {
-            return Err(first.clone());
-        }
-        Ok(events)
-    }
-
-    /// Answers the invite as you in every copy from a Google account
-    /// (`copy_ids` from `MergedEvent`). Returns how many were answered.
-    pub fn answer(&self, copy_ids: &[String], answer: Answer) -> Result<usize, String> {
-        let mut answered = 0;
-        for account in self.accounts() {
-            for id in copy_ids
-                .iter()
-                .filter(|id| calenbear_google::is_from_account(&account.email, id))
-            {
-                if account.answer(id, answer).map_err(|e| e.to_string())? {
-                    answered += 1;
+                Err(_) => {
+                    unread_calendar_ids.insert(calendar.id.clone());
                 }
             }
         }
-        if answered == 0 {
-            return Err("none of its copies is an invite to you".into());
-        }
-        Ok(answered)
+        Ok(EventRead {
+            events,
+            unread_calendar_ids,
+        })
     }
 
-    fn account_of(&self, copy_id: &str) -> Result<Arc<GoogleAccount>, String> {
+    /// Answers the invite as you in each of `copy_ids`
+    /// (`MergedEvent::answer_ids`), every one tried whatever the others do.
+    pub fn answer(&self, copy_ids: &[String], answer: Answer) -> AnswerOutcome {
+        let mut outcome = AnswerOutcome::default();
+        for id in copy_ids {
+            let result = match self.find_account(id) {
+                Err(reason) => Err(reason),
+                Ok(account) => match account.answer(id, answer) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("you're not on its guest list any more".to_string()),
+                    Err(error) => Err(error.to_string()),
+                },
+            };
+            match result {
+                Ok(()) => outcome.answered.push(id.clone()),
+                Err(reason) => outcome.failed.push((id.clone(), reason)),
+            }
+        }
+        outcome
+    }
+
+    fn find_account(&self, copy_id: &str) -> Result<Arc<GoogleAccount>, String> {
         self.accounts()
             .into_iter()
             .find(|account| calenbear_google::is_from_account(&account.email, copy_id))
@@ -314,7 +450,7 @@ impl MacSource {
 
     /// The copy `copy_id` as it is in Google now, for the edit form.
     pub fn read_for_editing(&self, copy_id: &str) -> Result<EditableEvent, String> {
-        self.account_of(copy_id)?
+        self.find_account(copy_id)?
             .read_for_editing(copy_id)
             .map_err(|e| e.to_string())
     }
@@ -326,15 +462,51 @@ impl MacSource {
         was: &EditableEvent,
         now: &EventDraft,
     ) -> Result<(), String> {
-        self.account_of(copy_id)?
+        self.find_account(copy_id)?
             .save_edit(copy_id, was, now)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 }
 
+/// `work` on each of `jobs`, at most `limit` at once, the results in the
+/// jobs' order.
+fn run_bounded<J: Sync, R: Send>(
+    jobs: &[J],
+    limit: usize,
+    work: impl Fn(&J) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let workers = limit.clamp(1, jobs.len().max(1));
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(index) else {
+                            return done;
+                        };
+                        done.push((index, work(job)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .flatten()
+            .collect()
+    });
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 /// Which of the Mac store's accounts (by its name for them) is which Google
-/// account. The Mac may name a Google account "Google" rather than its
+/// account. Only a CalDAV account other than iCloud can be one (the Mac adds
+/// Google accounts over CalDAV; iCloud is CalDAV too, and macOS names it
+/// "iCloud"). The Mac may name a Google account "Google" rather than its
 /// address, so an account is matched by its calendars: the one whose
 /// calendar titles are mostly that Google account's, or failing titles,
 /// one named after the address.
@@ -343,7 +515,7 @@ pub fn find_google_groups(
     google: &BTreeMap<String, Vec<CalendarInfo>>,
 ) -> BTreeMap<String, String> {
     let mut labels: BTreeMap<&str, Vec<&CalendarInfo>> = BTreeMap::new();
-    for calendar in mac {
+    for calendar in mac.iter().filter(|c| could_be_google(c)) {
         labels
             .entry(calendar.account.as_str())
             .or_default()
@@ -372,6 +544,12 @@ pub fn find_google_groups(
     found
 }
 
+/// Whether one of the Mac's calendars could be in a Google account there.
+fn could_be_google(calendar: &CalendarInfo) -> bool {
+    calendar.account_kind == Some(AccountKind::CalDav)
+        && !calendar.account.eq_ignore_ascii_case("iCloud")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,6 +564,7 @@ mod tests {
             kind: CalendarKind::Regular,
             starts_hidden: false,
             writable: false,
+            account_kind: Some(AccountKind::CalDav),
         }
     }
 
@@ -423,5 +602,94 @@ mod tests {
             vec![calendar("g", "me@work.example", "me@work.example")],
         )]);
         assert_eq!(find_google_groups(&mac, &google).len(), 1);
+    }
+
+    #[test]
+    fn icloud_and_other_kinds_of_account_are_never_taken_for_google() {
+        let mut exchange = calendar("x", "Family", "Work");
+        exchange.account_kind = Some(AccountKind::Exchange);
+        let mac = [
+            calendar("a", "Family", "iCloud"),
+            calendar("b", "Calendar", "iCloud"),
+            exchange,
+        ];
+        let google = BTreeMap::from([(
+            "me@home.example".to_string(),
+            vec![
+                calendar("g1", "Family", "me@home.example"),
+                calendar("g2", "Calendar", "me@home.example"),
+            ],
+        )]);
+        assert!(find_google_groups(&mac, &google).is_empty());
+    }
+
+    #[test]
+    fn bounded_work_runs_every_job_in_order_a_few_at_a_time() {
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let jobs: Vec<u32> = (0..20).collect();
+        let results = run_bounded(&jobs, 4, |job| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            running.fetch_sub(1, Ordering::SeqCst);
+            job * 2
+        });
+        assert_eq!(results, (0..20).map(|j| j * 2).collect::<Vec<_>>());
+        assert!(most.load(Ordering::SeqCst) <= 4);
+        assert!(run_bounded(&Vec::<u32>::new(), 4, |j| *j).is_empty());
+    }
+
+    #[test]
+    fn a_partly_failed_answer_says_how_many_failed() {
+        let all_good = AnswerOutcome {
+            answered: vec!["a".into()],
+            failed: Vec::new(),
+        };
+        assert_eq!(all_good.describe_failure(), None);
+        let half = AnswerOutcome {
+            answered: vec!["a".into()],
+            failed: vec![("b".into(), "offline".into())],
+        };
+        assert_eq!(
+            half.describe_failure().as_deref(),
+            Some("1 of 2 copies weren't answered: offline")
+        );
+        let none = AnswerOutcome {
+            answered: Vec::new(),
+            failed: vec![("b".into(), "offline".into())],
+        };
+        assert_eq!(none.describe_failure().as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn a_calendars_problem_stays_until_that_calendar_reads() {
+        let source = MacSource::default();
+        let failed: Result<(), GoogleError> = Err(GoogleError::Network("offline".into()));
+        let worked: Result<(), GoogleError> = Ok(());
+        let team = ProblemScope::Calendar("team".into());
+        let other = ProblemScope::Calendar("other".into());
+        source.note_result("me@x", team.clone(), Some("Team"), &failed);
+        source.note_result("me@x", other, Some("Other"), &worked);
+        assert_eq!(
+            source.problems()[0].1.message,
+            "Team: couldn't reach Google: offline"
+        );
+        source.note_result("me@x", team, Some("Team"), &worked);
+        assert!(source.problems().is_empty());
+        // A lapsed sign-in comes first.
+        source.note_result(
+            "me@x",
+            ProblemScope::Calendar("a".into()),
+            Some("A"),
+            &failed,
+        );
+        source.note_result(
+            "me@x",
+            ProblemScope::CalendarList,
+            None,
+            &Err::<(), _>(GoogleError::SignedOut),
+        );
+        assert!(source.problems()[0].1.signed_out);
     }
 }

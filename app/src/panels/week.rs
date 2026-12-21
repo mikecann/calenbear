@@ -69,8 +69,10 @@ impl WeekPanel {
 
     fn want_week(&mut self, cx: &mut Context<Self>) {
         let (starts_at, ends_at) = self.bounds();
-        self.store
-            .update(cx, |store, cx| store.want_dates(starts_at, ends_at, cx));
+        let viewer = cx.entity_id();
+        self.store.update(cx, |store, cx| {
+            store.want_dates(viewer, starts_at, ends_at, cx)
+        });
     }
 
     fn bounds(&self) -> (i64, i64) {

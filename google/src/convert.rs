@@ -33,6 +33,32 @@ pub(crate) fn is_from_account(email: &str, id: &str) -> bool {
     google_calendar_id(email, id).is_some()
 }
 
+/// Whether `google_calendar` is the account's own primary calendar, whose
+/// id is its address: the one its invites arrive on.
+pub(crate) fn is_primary_calendar(email: &str, google_calendar: &str) -> bool {
+    google_calendar.eq_ignore_ascii_case(email)
+}
+
+/// Whether `google_calendar` is another person's primary calendar shared
+/// with this account (its id is their address), rather than this account's
+/// own or a secondary calendar (`...@group.calendar.google.com`) it can see.
+fn is_someone_elses_calendar(email: &str, google_calendar: &str) -> bool {
+    google_calendar.contains('@')
+        && !google_calendar.ends_with(".calendar.google.com")
+        && !is_primary_calendar(email, google_calendar)
+}
+
+/// Whether a guest list or organizer entry is you. Google's `self` marks
+/// whoever owns the calendar the copy was read from, which on a colleague's
+/// calendar shared with you is them, so it only counts on your own
+/// calendar; anywhere, your address is you.
+fn is_you(email: &str, own_calendar: bool, entry: &Value) -> bool {
+    entry["email"]
+        .as_str()
+        .is_some_and(|address| address.eq_ignore_ascii_case(email))
+        || (own_calendar && entry["self"].as_bool() == Some(true))
+}
+
 pub(crate) fn to_calendar_info(email: &str, calendar: &Value) -> CalendarInfo {
     let google_id = calendar["id"].as_str().unwrap_or_default();
     let title = calendar["summaryOverride"]
@@ -58,6 +84,7 @@ pub(crate) fn to_calendar_info(email: &str, calendar: &Value) -> CalendarInfo {
             && calendar["primary"].as_bool() != Some(true),
         writable: matches!(calendar["accessRole"].as_str(), Some("owner" | "writer"))
             && kind == CalendarKind::Regular,
+        account_kind: None,
     }
 }
 
@@ -87,9 +114,14 @@ pub(crate) fn to_calendar_event(
             .filter(|t| !t.is_empty())
             .map(str::to_string)
     };
-    // A free/busy-only share sends times and nothing else.
-    let title = text("summary").unwrap_or_else(|| "busy".to_string());
-    let guests = read_guests(event);
+    // A free/busy-only share (or someone's private event on a calendar you
+    // can only read) sends times and nothing else: a shadow of a real event.
+    let busy_only = text("summary").is_none() && !calendar.writable;
+    let title = text("summary")
+        .unwrap_or_else(|| if busy_only { "busy" } else { "(No title)" }.to_string());
+    let primary = is_primary_calendar(email, google_calendar);
+    let guests = read_guests(email, primary, event);
+    let organizer_is_you = is_organizer_you(email, google_calendar, event);
     let participation = match guests.iter().find(|g| g.is_me) {
         None => Participation::NotInvited,
         Some(me) => match me.answer {
@@ -100,10 +132,13 @@ pub(crate) fn to_calendar_event(
         },
     };
     // Your own event with only you on it is just your event.
-    let participation = match (participation, event["organizer"]["self"].as_bool()) {
-        (Participation::Accepted, Some(true)) => Participation::NotInvited,
+    let participation = match (participation, organizer_is_you) {
+        (Participation::Accepted, true) => Participation::NotInvited,
         (answer, _) => answer,
     };
+    // Only an invite on your own calendar is yours to answer: on anyone
+    // else's, the entry Google would change is theirs.
+    let answerable = primary && guests.iter().any(|g| g.is_me && !g.organizer);
     Some(CalendarEvent {
         id: format!(
             "{}|{}",
@@ -121,18 +156,33 @@ pub(crate) fn to_calendar_event(
         url: read_call_link(event),
         participation,
         guests,
-        editable: is_editable(calendar, event),
+        editable: calendar.writable && organizer_is_you && is_ordinary(event),
+        busy_only,
+        answerable,
     })
 }
 
-/// Whether Calenbear can change this event: on a calendar you can write
-/// to, organised from that calendar (Google's `organizer.self` is about the
-/// calendar, not you, and is left out when false), and an ordinary event
-/// rather than a birthday or a status.
-fn is_editable(calendar: &CalendarInfo, event: &Value) -> bool {
-    calendar.writable
-        && (event["organizer"]["self"].as_bool() == Some(true) || event["organizer"].is_null())
-        && matches!(event["eventType"].as_str(), None | Some("default"))
+/// Whether you organised the event: it's your address, or it was organised
+/// from the calendar it's on (Google's `organizer.self`, about the calendar,
+/// not you) and that calendar is yours or a secondary one rather than a
+/// colleague's own. An event with no organizer is the calendar's.
+fn is_organizer_you(email: &str, google_calendar: &str, event: &Value) -> bool {
+    let organizer = &event["organizer"];
+    if organizer["email"]
+        .as_str()
+        .is_some_and(|address| address.eq_ignore_ascii_case(email))
+    {
+        return true;
+    }
+    (organizer.is_null() || organizer["self"].as_bool() == Some(true))
+        && !is_someone_elses_calendar(email, google_calendar)
+}
+
+/// Whether Calenbear can change this kind of event: an ordinary one rather
+/// than a birthday or a status, and not someone else's locked or private
+/// copy.
+fn is_ordinary(event: &Value) -> bool {
+    matches!(event["eventType"].as_str(), None | Some("default"))
         && event["locked"].as_bool() != Some(true)
         && event["privateCopy"].as_bool() != Some(true)
 }
@@ -148,7 +198,9 @@ pub(crate) fn read_time(time: &Value) -> Option<(i64, bool)> {
     Some((calenbear_core::get_local_midnight(date, &Local), true))
 }
 
-fn read_guests(event: &Value) -> Vec<Guest> {
+/// The guest list; `primary` when it was read from the account's own
+/// calendar, where Google's `self` is you.
+fn read_guests(account: &str, primary: bool, event: &Value) -> Vec<Guest> {
     let organizer = event["organizer"]["email"].as_str();
     event["attendees"]
         .as_array()
@@ -169,7 +221,7 @@ fn read_guests(event: &Value) -> Vec<Guest> {
                 optional: a["optional"].as_bool() == Some(true),
                 organizer: a["organizer"].as_bool() == Some(true)
                     || (organizer.is_some() && email.as_deref() == organizer),
-                is_me: a["self"].as_bool() == Some(true),
+                is_me: is_you(account, primary, a),
                 email,
             }
         })
@@ -407,9 +459,79 @@ mod tests {
         assert!(to_calendar_event(ME, &calendar(), &marker).is_none());
         let busy = json!({"id": "b", "start": {"dateTime": "2026-12-17T08:00:00Z"},
             "end": {"dateTime": "2026-12-17T09:00:00Z"}});
-        assert_eq!(
-            to_calendar_event(ME, &calendar(), &busy).unwrap().title,
-            "busy"
+        let shared = to_calendar_info(
+            ME,
+            &json!({"id": "boss@work.example", "accessRole": "freeBusyReader"}),
         );
+        let shadow = to_calendar_event(ME, &shared, &busy).unwrap();
+        assert_eq!(shadow.title, "busy");
+        assert!(shadow.busy_only);
+    }
+
+    #[test]
+    fn your_own_untitled_event_is_not_a_shadow() {
+        let mine = to_calendar_info(
+            ME,
+            &json!({"id": ME, "accessRole": "owner", "primary": true}),
+        );
+        let untitled = json!({"id": "u", "start": {"dateTime": "2026-12-17T08:00:00Z"},
+            "end": {"dateTime": "2026-12-17T09:00:00Z"}, "organizer": {"email": ME, "self": true}});
+        let converted = to_calendar_event(ME, &mine, &untitled).unwrap();
+        assert!(!converted.busy_only);
+        assert!(converted.editable);
+        assert_eq!(converted.title, "(No title)");
+    }
+
+    #[test]
+    fn on_a_colleagues_calendar_self_is_them_not_you() {
+        const BOSS: &str = "boss@work.example";
+        let theirs = to_calendar_info(ME, &json!({"id": BOSS, "accessRole": "writer"}));
+        let when = json!({"dateTime": "2026-12-17T08:00:00+08:00"});
+        // Their invite from someone else: Google marks their entry `self`.
+        let their_invite = json!({"id": "i", "summary": "1:1", "start": when, "end": when,
+        "organizer": {"email": "ceo@work.example"},
+        "attendees": [
+            {"email": "ceo@work.example", "organizer": true, "responseStatus": "accepted"},
+            {"email": BOSS, "self": true, "responseStatus": "declined"}
+        ]});
+        let converted = to_calendar_event(ME, &theirs, &their_invite).unwrap();
+        assert_eq!(converted.participation, Participation::NotInvited);
+        assert!(converted.guests.iter().all(|g| !g.is_me));
+        assert!(!converted.answerable);
+        // Their own meeting, organised from their calendar.
+        let their_meeting = json!({"id": "m", "summary": "Review", "start": when, "end": when,
+        "organizer": {"email": BOSS, "self": true},
+        "attendees": [
+            {"email": BOSS, "self": true, "organizer": true, "responseStatus": "accepted"},
+            {"email": ME, "responseStatus": "needsAction"}
+        ]});
+        let converted = to_calendar_event(ME, &theirs, &their_meeting).unwrap();
+        assert!(!converted.editable, "their meeting isn't yours to edit");
+        // You're on it, so it shows your answer, but it's answered from
+        // your own calendar's copy, not theirs.
+        assert_eq!(converted.participation, Participation::Pending);
+        assert!(!converted.answerable);
+        // Your own calendar's copy of it is yours to answer.
+        let your_copy = json!({"id": "m", "summary": "Review", "start": when, "end": when,
+        "organizer": {"email": BOSS},
+        "attendees": [
+            {"email": BOSS, "organizer": true, "responseStatus": "accepted"},
+            {"email": ME, "self": true, "responseStatus": "needsAction"}
+        ]});
+        let converted = to_calendar_event(ME, &calendar(), &your_copy).unwrap();
+        assert_eq!(converted.participation, Participation::Pending);
+        assert!(converted.answerable);
+    }
+
+    #[test]
+    fn your_events_on_a_secondary_calendar_are_editable() {
+        let gym = to_calendar_info(
+            ME,
+            &json!({"id": "abc@group.calendar.google.com", "accessRole": "owner"}),
+        );
+        let when = json!({"dateTime": "2026-12-17T08:00:00+08:00"});
+        let event = json!({"id": "g", "summary": "Gym", "start": when, "end": when,
+            "organizer": {"email": "abc@group.calendar.google.com", "self": true}});
+        assert!(to_calendar_event(ME, &gym, &event).unwrap().editable);
     }
 }

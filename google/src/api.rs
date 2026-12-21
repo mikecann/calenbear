@@ -2,7 +2,7 @@
 //! answering invites. Errors say what went wrong, never what an event holds.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,7 +21,8 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(120);
 pub enum GoogleError {
     /// No answer from Google: offline, or it timed out.
     Network(String),
-    /// Google said no: the status and its own short reason.
+    /// Google said no: the status and its reason code ("rateLimitExceeded"),
+    /// never its free-text message, which can quote what was sent.
     Refused { status: u16, reason: String },
     /// The sign-in was revoked or expired: sign in again.
     SignedOut,
@@ -83,35 +84,46 @@ struct TokenAnswer {
     refresh_token: Option<String>,
 }
 
-fn agent() -> ureq::Agent {
+/// One connection pool for a session's calls (or a one-off's).
+fn create_agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(CALL_TIMEOUT).build()
 }
 
-/// A failed call as a `GoogleError`, keeping only Google's short reason.
+/// A failed call as a `GoogleError`, keeping only Google's reason code.
 fn to_error(error: ureq::Error) -> GoogleError {
     match error {
         ureq::Error::Status(status, response) => {
             let body: Value = response.into_json().unwrap_or(Value::Null);
-            let reason = body["error"]["message"]
-                .as_str()
-                .or_else(|| body["error_description"].as_str())
-                .or_else(|| body["error"].as_str())
-                .unwrap_or("no reason given")
-                .to_string();
-            if body["error"].as_str() == Some("invalid_grant") {
-                return GoogleError::SignedOut;
-            }
-            if status == 412 {
-                return GoogleError::ChangedSince;
-            }
-            GoogleError::Refused { status, reason }
+            to_refusal(status, &body)
         }
-        ureq::Error::Transport(transport) => GoogleError::Network(transport.to_string()),
+        // Not the whole error: it names the URL, and so the calendar.
+        ureq::Error::Transport(transport) => GoogleError::Network(match transport.message() {
+            Some(message) => format!("{}: {message}", transport.kind()),
+            None => transport.kind().to_string(),
+        }),
     }
 }
 
-fn post_token(form: &[(&str, &str)]) -> Result<Tokens, GoogleError> {
-    let answer: TokenAnswer = agent()
+/// Google's error body as a `GoogleError`: the Calendar API's reason code
+/// (`error.errors[0].reason`, or `error.status`), or OAuth's error code.
+fn to_refusal(status: u16, body: &Value) -> GoogleError {
+    if body["error"].as_str() == Some("invalid_grant") {
+        return GoogleError::SignedOut;
+    }
+    if status == 412 {
+        return GoogleError::ChangedSince;
+    }
+    let reason = body["error"]["errors"][0]["reason"]
+        .as_str()
+        .or_else(|| body["error"]["status"].as_str())
+        .or_else(|| body["error"].as_str())
+        .unwrap_or("no reason given")
+        .to_string();
+    GoogleError::Refused { status, reason }
+}
+
+fn post_token(agent: &ureq::Agent, form: &[(&str, &str)]) -> Result<Tokens, GoogleError> {
+    let answer: TokenAnswer = agent
         .post(TOKEN)
         .send_form(form)
         .map_err(to_error)?
@@ -130,28 +142,41 @@ pub(crate) fn exchange_code(
     redirect: &str,
     verifier: &str,
 ) -> Result<Tokens, GoogleError> {
-    post_token(&[
-        ("grant_type", "authorization_code"),
-        ("code", code),
-        ("client_id", &client.client_id),
-        ("client_secret", &client.client_secret),
-        ("redirect_uri", redirect),
-        ("code_verifier", verifier),
-    ])
+    post_token(
+        &create_agent(),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", &client.client_id),
+            ("client_secret", &client.client_secret),
+            ("redirect_uri", redirect),
+            ("code_verifier", verifier),
+        ],
+    )
 }
 
 /// The account's address: its primary calendar's id is the address, which
 /// saves asking for the email scope.
 pub(crate) fn read_primary_calendar_id(access_token: &str) -> Result<String, GoogleError> {
-    let answer: Value = get(access_token, &format!("{CALENDAR}/calendars/primary"), &[])?;
+    let answer: Value = get(
+        &create_agent(),
+        access_token,
+        &format!("{CALENDAR}/calendars/primary"),
+        &[],
+    )?;
     answer["id"]
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| GoogleError::BadAnswer("no primary calendar".into()))
 }
 
-fn get(access_token: &str, url: &str, query: &[(&str, &str)]) -> Result<Value, GoogleError> {
-    let mut request = agent()
+fn get(
+    agent: &ureq::Agent,
+    access_token: &str,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Result<Value, GoogleError> {
+    let mut request = agent
         .get(url)
         .set("Authorization", &format!("Bearer {access_token}"));
     for (key, value) in query {
@@ -171,12 +196,30 @@ fn segment(text: &str) -> String {
         .replace('+', "%20")
 }
 
+/// Where a session's access token is up to.
+enum Access {
+    /// None got yet, or the last one was refused.
+    None,
+    /// Good until `expires_at`, by the wall clock: a monotonic clock stops
+    /// while the Mac sleeps, so a token would look fresh for an hour after
+    /// waking while Google refuses it.
+    Valid {
+        token: String,
+        expires_at: SystemTime,
+    },
+    /// Google refused the refresh token: the account has to sign in again.
+    /// Kept so every call doesn't ask again.
+    SignedOut,
+}
+
 /// One account's tokens: the refresh token from the keychain, and an access
-/// token got from it when needed and kept until it nearly expires.
+/// token got from it when needed and kept until it nearly expires. One
+/// connection pool for all its calls.
 pub(crate) struct Session {
     client: ClientFile,
     refresh_token: String,
-    access: Mutex<Option<(String, Instant)>>,
+    agent: ureq::Agent,
+    access: Mutex<Access>,
 }
 
 impl Session {
@@ -184,8 +227,13 @@ impl Session {
         Self {
             client,
             refresh_token,
-            access: Mutex::new(None),
+            agent: create_agent(),
+            access: Mutex::new(Access::None),
         }
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client.client_id
     }
 
     fn access_token(&self) -> Result<String, GoogleError> {
@@ -193,41 +241,84 @@ impl Session {
             .access
             .lock()
             .map_err(|_| GoogleError::BadAnswer("token lock poisoned".into()))?;
-        if let Some((token, until)) = access.as_ref() {
-            if Instant::now() < *until {
-                return Ok(token.clone());
+        match &*access {
+            Access::Valid { token, expires_at } if SystemTime::now() < *expires_at => {
+                return Ok(token.clone())
+            }
+            Access::SignedOut => return Err(GoogleError::SignedOut),
+            Access::Valid { .. } | Access::None => {}
+        }
+        let tokens = match post_token(
+            &self.agent,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &self.refresh_token),
+                ("client_id", &self.client.client_id),
+                ("client_secret", &self.client.client_secret),
+            ],
+        ) {
+            Ok(tokens) => tokens,
+            Err(GoogleError::SignedOut) => {
+                *access = Access::SignedOut;
+                return Err(GoogleError::SignedOut);
+            }
+            Err(error) => return Err(error),
+        };
+        let lasts = Duration::from_secs(tokens.expires_in.max(60)).saturating_sub(EXPIRY_MARGIN);
+        *access = Access::Valid {
+            token: tokens.access_token.clone(),
+            expires_at: SystemTime::now() + lasts,
+        };
+        Ok(tokens.access_token)
+    }
+
+    /// Forgets `token` if it's still the one kept, so the next call gets
+    /// another.
+    fn drop_access_token(&self, token: &str) {
+        if let Ok(mut access) = self.access.lock() {
+            if matches!(&*access, Access::Valid { token: kept, .. } if kept == token) {
+                *access = Access::None;
             }
         }
-        let tokens = post_token(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &self.refresh_token),
-            ("client_id", &self.client.client_id),
-            ("client_secret", &self.client.client_secret),
-        ])?;
-        let lasts = Duration::from_secs(tokens.expires_in.max(60)).saturating_sub(EXPIRY_MARGIN);
-        *access = Some((tokens.access_token.clone(), Instant::now() + lasts));
-        Ok(tokens.access_token)
+    }
+
+    /// Runs `call` with an access token. When Google says the token's no
+    /// good (401: revoked, or expired early), gets a fresh one and tries
+    /// once more.
+    fn with_token<T>(
+        &self,
+        call: impl Fn(&str) -> Result<T, GoogleError>,
+    ) -> Result<T, GoogleError> {
+        let token = self.access_token()?;
+        match call(&token) {
+            Err(GoogleError::Refused { status: 401, .. }) => {
+                self.drop_access_token(&token);
+                call(&self.access_token()?)
+            }
+            result => result,
+        }
     }
 
     /// Every page of a list call's `items`.
     fn list_all(&self, url: &str, query: &[(&str, &str)]) -> Result<Vec<Value>, GoogleError> {
-        let token = self.access_token()?;
-        let mut items = Vec::new();
-        let mut page: Option<String> = None;
-        loop {
-            let mut query = query.to_vec();
-            if let Some(page) = &page {
-                query.push(("pageToken", page));
+        self.with_token(|token| {
+            let mut items = Vec::new();
+            let mut page: Option<String> = None;
+            loop {
+                let mut query = query.to_vec();
+                if let Some(page) = &page {
+                    query.push(("pageToken", page));
+                }
+                let mut answer = get(&self.agent, token, url, &query)?;
+                if let Value::Array(found) = answer["items"].take() {
+                    items.extend(found);
+                }
+                match answer["nextPageToken"].as_str() {
+                    Some(next) => page = Some(next.to_string()),
+                    None => return Ok(items),
+                }
             }
-            let mut answer = get(&token, url, &query)?;
-            if let Value::Array(found) = answer["items"].take() {
-                items.extend(found);
-            }
-            match answer["nextPageToken"].as_str() {
-                Some(next) => page = Some(next.to_string()),
-                None => return Ok(items),
-            }
-        }
+        })
     }
 
     pub fn list_calendars(&self) -> Result<Vec<Value>, GoogleError> {
@@ -257,54 +348,40 @@ impl Session {
         )
     }
 
-    /// Sets your answer on the invite and tells the organizer. Sends the
-    /// whole guest list back with only your answer changed, and only if the
-    /// event hasn't changed since it was read (its etag). `false` when this
-    /// copy isn't one you're invited to (the organizer's own, a shared
-    /// calendar's), so there's nothing to answer in it.
+    /// Sets `email`'s answer on the invite and tells the organizer, only if
+    /// the event hasn't changed since it was read (its etag). `false` when
+    /// `email` isn't a guest in this copy, or organised it, so there's
+    /// nothing to answer.
     pub fn answer(
         &self,
         calendar_id: &str,
         event_id: &str,
+        email: &str,
         answer: Answer,
     ) -> Result<bool, GoogleError> {
-        let token = self.access_token()?;
         let url = event_url(calendar_id, event_id);
-        let event = get(&token, &url, &[])?;
-        let etag = event["etag"].as_str().unwrap_or("").to_string();
-        let mut attendees = event["attendees"].as_array().cloned().unwrap_or_default();
-        let Some(me) = attendees
-            .iter_mut()
-            .find(|a| a["self"].as_bool() == Some(true) && a["organizer"].as_bool() != Some(true))
-        else {
-            return Ok(false);
-        };
-        me["responseStatus"] = Value::from(answer.as_google());
-        // With a guest list too long for Google to send, it takes your own
-        // entry alone.
-        if event["attendeesOmitted"].as_bool() == Some(true) {
-            let mine = me.clone();
-            attendees = vec![mine];
-        }
-        let mut request = agent()
-            .request("PATCH", &url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .query("sendUpdates", "all");
-        if !etag.is_empty() {
-            request = request.set("If-Match", &etag);
-        }
-        request
-            .send_json(serde_json::json!({ "attendees": attendees }))
-            .map_err(to_error)?;
-        Ok(true)
+        self.with_token(|token| {
+            let event = get(&self.agent, token, &url, &[])?;
+            let Some(body) = build_answer(&event, email, answer) else {
+                return Ok(false);
+            };
+            let etag = event["etag"].as_str().unwrap_or("");
+            let mut request = self
+                .agent
+                .request("PATCH", &url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .query("sendUpdates", "all");
+            if !etag.is_empty() {
+                request = request.set("If-Match", etag);
+            }
+            request.send_json(body).map_err(to_error)?;
+            Ok(true)
+        })
     }
 
     pub fn get_event(&self, calendar_id: &str, event_id: &str) -> Result<Value, GoogleError> {
-        get(
-            &self.access_token()?,
-            &event_url(calendar_id, event_id),
-            &[],
-        )
+        let url = event_url(calendar_id, event_id);
+        self.with_token(|token| get(&self.agent, token, &url, &[]))
     }
 
     /// Changes the fields in `changes`, only if the event is still as it
@@ -317,17 +394,41 @@ impl Session {
         changes: &Value,
         tell_guests: bool,
     ) -> Result<(), GoogleError> {
-        let token = self.access_token()?;
-        let mut request = agent()
-            .request("PATCH", &event_url(calendar_id, event_id))
-            .set("Authorization", &format!("Bearer {token}"))
-            .query("sendUpdates", if tell_guests { "all" } else { "none" });
-        if !etag.is_empty() {
-            request = request.set("If-Match", etag);
-        }
-        request.send_json(changes).map_err(to_error)?;
-        Ok(())
+        let url = event_url(calendar_id, event_id);
+        self.with_token(|token| {
+            let mut request = self
+                .agent
+                .request("PATCH", &url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .query("sendUpdates", if tell_guests { "all" } else { "none" });
+            if !etag.is_empty() {
+                request = request.set("If-Match", etag);
+            }
+            request.send_json(changes).map_err(to_error)?;
+            Ok(())
+        })
     }
+}
+
+/// The PATCH body that sets `email`'s answer on `event` (as Google sent it),
+/// or `None` when `email` isn't a guest, or is the organizer. The whole
+/// guest list goes back with only that answer changed; when Google left the
+/// list out (too long to send), just your entry goes, marked as such, so
+/// Google doesn't take it as the whole list.
+pub(crate) fn build_answer(event: &Value, email: &str, answer: Answer) -> Option<Value> {
+    let mut attendees = event["attendees"].as_array().cloned().unwrap_or_default();
+    let me = attendees.iter_mut().find(|a| {
+        a["email"]
+            .as_str()
+            .is_some_and(|address| address.eq_ignore_ascii_case(email))
+            && a["organizer"].as_bool() != Some(true)
+    })?;
+    me["responseStatus"] = Value::from(answer.as_google());
+    if event["attendeesOmitted"].as_bool() == Some(true) {
+        let mine = me.clone();
+        return Some(serde_json::json!({ "attendees": [mine], "attendeesOmitted": true }));
+    }
+    Some(serde_json::json!({ "attendees": attendees }))
 }
 
 fn event_url(calendar_id: &str, event_id: &str) -> String {
@@ -342,4 +443,77 @@ pub(crate) fn rfc3339(unix: i64) -> Result<String, GoogleError> {
     chrono::DateTime::from_timestamp(unix, 0)
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .ok_or_else(|| GoogleError::BadAnswer(format!("no such time: {unix}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ME: &str = "me@work.example";
+
+    #[test]
+    fn an_answer_changes_only_your_entry() {
+        let event = json!({"attendees": [
+            {"email": "boss@work.example", "organizer": true, "responseStatus": "accepted"},
+            {"email": "Me@Work.example", "responseStatus": "needsAction"},
+            {"email": "sam@x.example", "self": true, "responseStatus": "needsAction"}
+        ]});
+        let body = build_answer(&event, ME, Answer::Yes).unwrap();
+        let answers: Vec<&str> = body["attendees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["responseStatus"].as_str().unwrap())
+            .collect();
+        assert_eq!(answers, ["accepted", "accepted", "needsAction"]);
+        assert!(body.get("attendeesOmitted").is_none());
+    }
+
+    #[test]
+    fn a_long_guest_list_sends_your_entry_marked_as_partial() {
+        let event = json!({"attendeesOmitted": true, "attendees": [
+            {"email": ME, "self": true, "responseStatus": "needsAction"}
+        ]});
+        let body = build_answer(&event, ME, Answer::No).unwrap();
+        assert_eq!(
+            body,
+            json!({"attendees": [{"email": ME, "self": true, "responseStatus": "declined"}],
+                   "attendeesOmitted": true})
+        );
+    }
+
+    #[test]
+    fn nothing_to_answer_when_you_arent_a_guest_or_organised_it() {
+        // `self` alone is whoever owns the calendar, not you.
+        let theirs = json!({"attendees": [
+            {"email": "boss@work.example", "self": true, "responseStatus": "needsAction"}
+        ]});
+        assert_eq!(build_answer(&theirs, ME, Answer::Yes), None);
+        let yours = json!({"attendees": [
+            {"email": ME, "self": true, "organizer": true, "responseStatus": "accepted"}
+        ]});
+        assert_eq!(build_answer(&yours, ME, Answer::No), None);
+    }
+
+    #[test]
+    fn refusals_keep_the_reason_code_not_the_message() {
+        let body = json!({"error": {"code": 403, "message": "Quota for \"Secret meeting\"",
+            "status": "PERMISSION_DENIED",
+            "errors": [{"reason": "rateLimitExceeded", "message": "Secret meeting"}]}});
+        match to_refusal(403, &body) {
+            GoogleError::Refused { status, reason } => {
+                assert_eq!((status, reason.as_str()), (403, "rateLimitExceeded"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            to_refusal(400, &json!({"error": "invalid_grant"})),
+            GoogleError::SignedOut
+        ));
+        assert!(matches!(
+            to_refusal(412, &json!({})),
+            GoogleError::ChangedSince
+        ));
+    }
 }

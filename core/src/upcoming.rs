@@ -82,10 +82,13 @@ mod tests {
                 participation: Participation::Accepted,
                 guests: Vec::new(),
                 editable: false,
+                busy_only: false,
+                answerable: false,
             },
             calendar_ids: vec!["c".into()],
             copy_ids: Vec::new(),
             editable_id: None,
+            answer_ids: Vec::new(),
             participation: Participation::Accepted,
         }
     }

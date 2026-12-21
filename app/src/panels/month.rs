@@ -81,8 +81,10 @@ impl MonthPanel {
 
     fn want_month(&mut self, cx: &mut Context<Self>) {
         let (starts_at, ends_at) = self.bounds();
-        self.store
-            .update(cx, |store, cx| store.want_dates(starts_at, ends_at, cx));
+        let viewer = cx.entity_id();
+        self.store.update(cx, |store, cx| {
+            store.want_dates(viewer, starts_at, ends_at, cx)
+        });
     }
 
     fn show_month(&mut self, month: NaiveDate, cx: &mut Context<Self>) {

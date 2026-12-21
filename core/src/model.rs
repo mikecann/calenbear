@@ -19,6 +19,22 @@ pub struct CalendarInfo {
     /// or can edit. The Mac's calendars are read only.
     #[serde(default)]
     pub writable: bool,
+    /// For the Mac's calendars, the kind of account EventKit says it's in.
+    /// `None` for Google's own and demo calendars.
+    #[serde(default)]
+    pub account_kind: Option<AccountKind>,
+}
+
+/// The kind of account one of the Mac's calendars is in, as EventKit has it.
+/// Google accounts added to the Mac are CalDAV, as iCloud is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccountKind {
+    Local,
+    Exchange,
+    CalDav,
+    Subscribed,
+    Birthdays,
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +112,15 @@ pub struct CalendarEvent {
     /// on a calendar you can write to.
     #[serde(default)]
     pub editable: bool,
+    /// Times only, from a calendar you can see but not change with no title
+    /// on it: a free/busy share's shadow of some real event, folded into
+    /// that event when the two line up.
+    #[serde(default)]
+    pub busy_only: bool,
+    /// An invite to you that Calenbear can answer: read from Google, on
+    /// your own calendar, with you on its guest list.
+    #[serde(default)]
+    pub answerable: bool,
 }
 
 impl CalendarEvent {
@@ -121,6 +146,8 @@ pub struct MergedEvent {
     pub copy_ids: Vec<String>,
     /// The copy that editing changes: the first one that's yours to change.
     pub editable_id: Option<String>,
+    /// The copies answering the invite answers (`CalendarEvent::answerable`).
+    pub answer_ids: Vec<String>,
     /// Declined only when every copy is declined.
     pub participation: Participation,
 }

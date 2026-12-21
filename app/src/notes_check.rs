@@ -43,8 +43,10 @@ fn build_report() -> Result<serde_json::Value, String> {
     // the Mac's calendar store.
     let settings = Settings::load();
     let source = Source::from_env(&settings.google_accounts);
-    source.list_calendars()?;
-    let events = source.list_events(now - span, now + span, &settings.hidden_calendar_ids)?;
+    source.list_calendars(true)?;
+    let events = source
+        .list_events(now - span, now + span, &settings.hidden_calendar_ids, true)?
+        .events;
     let mut total = NoteProblems::default();
     let mut with_notes = 0;
     let mut with_addresses_but_no_links = 0;

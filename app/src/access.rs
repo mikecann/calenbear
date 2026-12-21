@@ -12,15 +12,20 @@ pub enum Access {
     /// macOS's prompt is up.
     Asking,
     Granted,
-    /// Said no, or turned off; only System Settings can change it now.
+    /// Said no, or turned off; only System Settings can change it now,
+    /// which is read again whenever Calenbear comes to the front.
     Refused,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum AccessEvent {
+    /// What macOS says: at launch, and again on coming to the front (it may
+    /// have been changed in System Settings meanwhile).
     StatusRead(AccessStatus),
     AskClicked,
-    Answered { granted: bool },
+    Answered {
+        granted: bool,
+    },
 }
 
 /// A move the current state doesn't allow (a second click while macOS's
@@ -30,7 +35,11 @@ pub struct RefusedMove;
 
 pub fn transition_access(state: Access, event: AccessEvent) -> Result<Access, RefusedMove> {
     match (state, event) {
-        (Access::Checking, AccessEvent::StatusRead(status)) => Ok(match status {
+        // While macOS's prompt is up, its answer says how it went.
+        (
+            Access::Checking | Access::NeedsAsking | Access::Granted | Access::Refused,
+            AccessEvent::StatusRead(status),
+        ) => Ok(match status {
             AccessStatus::NotAsked => Access::NeedsAsking,
             AccessStatus::Granted => Access::Granted,
             AccessStatus::Denied | AccessStatus::Restricted | AccessStatus::WriteOnly => {
@@ -87,7 +96,29 @@ mod tests {
     }
 
     #[test]
-    fn granted_and_refused_are_final() {
+    fn access_turned_on_in_system_settings_is_seen_when_read_again() {
+        let state = transition_access(
+            Access::Refused,
+            AccessEvent::StatusRead(AccessStatus::Granted),
+        );
+        assert_eq!(state, Ok(Access::Granted));
+        let state = transition_access(
+            Access::Granted,
+            AccessEvent::StatusRead(AccessStatus::Denied),
+        );
+        assert_eq!(state, Ok(Access::Refused));
+        assert_eq!(
+            transition_access(
+                Access::Asking,
+                AccessEvent::StatusRead(AccessStatus::Granted)
+            ),
+            Err(RefusedMove),
+            "the prompt's own answer settles it"
+        );
+    }
+
+    #[test]
+    fn granted_and_refused_cant_be_asked_again() {
         for state in [Access::Granted, Access::Refused] {
             assert_eq!(
                 transition_access(state, AccessEvent::AskClicked),

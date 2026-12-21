@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use calenbear_core::CalendarInfo;
+use calenbear_google::ClientFileProblem;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadbear_dock::{
@@ -17,7 +18,9 @@ use threadbear_dock::{
 use crate::access::Access;
 use crate::panels::{PanelKind, PanelView};
 use crate::settings::find_settings_folder;
-use crate::store::{CalendarStore, GoogleSignIn, StoreEvent};
+use crate::sign_in::GoogleSignIn;
+use crate::source::{client_file_path, AccountProblem};
+use crate::store::{CalendarStore, StoreEvent};
 use crate::theme::{self, solid};
 
 actions!(
@@ -75,6 +78,13 @@ impl Shell {
             StoreEvent::ShowWeekOf(date) => this.show_week_of(*date, cx),
         });
         let store_changed = cx.observe(&store, |_, _, cx| cx.notify());
+        // Calendar access may have been turned on in System Settings while
+        // Calenbear was behind it.
+        let activated = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.store.update(cx, |store, cx| store.recheck_access(cx));
+            }
+        });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
@@ -83,7 +93,7 @@ impl Shell {
             dock,
             panels,
             focus,
-            _subscriptions: vec![store_events, store_changed],
+            _subscriptions: vec![store_events, store_changed, activated],
         }
     }
 
@@ -180,13 +190,27 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let access = self.store.read(cx).access();
+        let store = self.store.read(cx);
+        let access = store.access();
+        // Google accounts don't need the Mac's calendars: with one signed
+        // in, the panels show, and missing access is a strip along the top.
+        let has_google = !store.google_accounts().is_empty();
         let main = if access == Access::Granted {
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .child(self.dock.clone())
+                .into_any_element()
+        } else if has_google && access != Access::Checking {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(self.render_access_strip(access))
+                .child(div().flex_1().min_h_0().child(self.dock.clone()))
                 .into_any_element()
         } else {
             self.render_access_gate(access).into_any_element()
@@ -222,16 +246,25 @@ impl Render for Shell {
 impl Shell {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
-        let is_granted = store.access() == Access::Granted;
         let calendars: Vec<CalendarInfo> = store.calendars().to_vec();
+        let google_accounts: Vec<String> = store.google_accounts().to_vec();
         let mut by_account: BTreeMap<&str, Vec<&CalendarInfo>> = BTreeMap::new();
+        // A Google account with no calendars read (its sign-in lapsed)
+        // still shows, to say so and sign in again.
+        for email in &google_accounts {
+            if !calendars
+                .iter()
+                .any(|c| c.account.eq_ignore_ascii_case(email))
+            {
+                by_account.entry(email.as_str()).or_default();
+            }
+        }
         for calendar in &calendars {
             by_account
                 .entry(calendar.account.as_str())
                 .or_default()
                 .push(calendar);
         }
-        let google_accounts: Vec<String> = store.google_accounts().to_vec();
         let can_sign_in = store.can_sign_in_to_google();
         let problems = store.google_problems();
         let groups: Vec<AnyElement> = by_account
@@ -250,14 +283,7 @@ impl Shell {
                     .gap(px(1.))
                     .mb(px(14.))
                     .child(self.render_account_heading(account, is_google))
-                    .children(problem.map(|problem| {
-                        div()
-                            .px(px(6.))
-                            .pb(px(4.))
-                            .text_xs()
-                            .text_color(solid(0xE5675C))
-                            .child(problem)
-                    }))
+                    .children(problem.map(|problem| self.render_problem(account, problem)))
                     .children(
                         calendars
                             .into_iter()
@@ -290,7 +316,7 @@ impl Shell {
                     .px(px(10.))
                     .overflow_y_scroll()
                     .children(groups)
-                    .when(is_granted && can_sign_in, |list| {
+                    .when(can_sign_in, |list| {
                         list.child(self.render_google_sign_in(cx))
                     }),
             )
@@ -333,16 +359,50 @@ impl Shell {
             })
     }
 
-    /// "Connect a Google account", and where a sign-in is up to.
+    /// What's wrong reading a Google account, with a way to sign in again
+    /// when that's what it needs.
+    fn render_problem(&self, account: &str, problem: AccountProblem) -> impl IntoElement {
+        let email = account.to_string();
+        let store = self.store.clone();
+        div()
+            .px(px(6.))
+            .pb(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_xs()
+            .child(div().text_color(solid(0xE5675C)).child(problem.message))
+            .when(problem.signed_out, |note| {
+                note.child(
+                    div()
+                        .id(SharedString::from(format!("sign-in-again-{account}")))
+                        .text_color(solid(theme::MUTED))
+                        .cursor_pointer()
+                        .hover(|link| link.text_color(solid(theme::TEXT)))
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |store, cx| store.sign_in_again(&email, cx));
+                        })
+                        .child("Sign in again"),
+                )
+            })
+    }
+
+    /// "Connect a Google account", and where a sign-in is up to; or, with
+    /// no OAuth client to sign in with, why not and where it goes.
     fn render_google_sign_in(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store_ref = self.store.read(cx);
         let state = store_ref.google_sign_in().clone();
-        let clients = store_ref.google_clients().to_vec();
+        let (clients, setup_note) = match store_ref.google_clients() {
+            Ok(clients) => (clients.clone(), None),
+            Err(problem) => (Vec::new(), Some(describe_client_problem(problem))),
+        };
         let note = match &state {
             GoogleSignIn::Idle => None,
-            GoogleSignIn::Waiting => Some("Finish signing in in your browser.".to_string()),
+            GoogleSignIn::Waiting { .. } => Some("Finish signing in in your browser.".to_string()),
             GoogleSignIn::Failed(reason) => Some(reason.clone()),
         };
+        let is_waiting = matches!(state, GoogleSignIn::Waiting { .. });
+        let cancel_store = self.store.clone();
         let several = clients.len() > 1;
         let buttons = clients.into_iter().enumerate().map(|(index, client)| {
             let store = self.store.clone();
@@ -361,7 +421,7 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|b| b.bg(solid(theme::HOVER)).text_color(solid(theme::TEXT)))
                 .on_click(move |_, _, cx| {
-                    store.update(cx, |store, cx| store.sign_in_to_google(index, cx));
+                    store.update(cx, |store, cx| store.sign_in_to_google(index, None, cx));
                 })
                 .child(label)
         });
@@ -371,6 +431,13 @@ impl Shell {
             .gap(px(2.))
             .mb(px(14.))
             .children(buttons)
+            .children(setup_note.map(|note| {
+                div()
+                    .px(px(6.))
+                    .text_xs()
+                    .text_color(solid(theme::FAINT))
+                    .child(note)
+            }))
             .children(note.map(|note| {
                 div()
                     .px(px(6.))
@@ -381,6 +448,21 @@ impl Shell {
                     }))
                     .child(note)
             }))
+            .when(is_waiting, |section| {
+                section.child(
+                    div()
+                        .id("cancel-sign-in")
+                        .px(px(6.))
+                        .text_xs()
+                        .text_color(solid(theme::MUTED))
+                        .cursor_pointer()
+                        .hover(|link| link.text_color(solid(theme::TEXT)))
+                        .on_click(move |_, _, cx| {
+                            cancel_store.update(cx, |store, cx| store.cancel_sign_in(cx));
+                        })
+                        .child("Cancel"),
+                )
+            })
     }
 
     fn render_calendar_row(
@@ -421,24 +503,10 @@ impl Shell {
             )
     }
 
+    /// Calendar access, filling the window when there's nothing else to
+    /// show.
     fn render_access_gate(&self, access: Access) -> impl IntoElement {
-        let (message, button): (&str, Option<(&str, bool)>) = match access {
-            Access::Checking => ("Opening your calendars…", None),
-            Access::NeedsAsking => (
-                "Calenbear shows the calendars on this Mac. Nothing leaves it.",
-                Some(("Allow access", true)),
-            ),
-            Access::Asking => (
-                "Answer macOS's question to carry on.",
-                Some(("Waiting for macOS…", false)),
-            ),
-            Access::Refused => (
-                "Calenbear can't read your calendars. Turn it on in System Settings, Privacy & Security, Calendars.",
-                Some(("Open System Settings", true)),
-            ),
-            Access::Granted => ("", None),
-        };
-        let store = self.store.clone();
+        let (message, button) = describe_access(access);
         div()
             .id("access-gate")
             .on_mouse_down(MouseButton::Left, move_or_zoom_window)
@@ -455,29 +523,100 @@ impl Shell {
                     .text_color(solid(theme::MUTED))
                     .child(message),
             )
-            .children(button.map(|(label, enabled)| {
+            .children(
+                button.map(|(label, enabled)| self.render_access_button(access, label, enabled)),
+            )
+    }
+
+    /// Calendar access, as a strip over the panels while Google accounts
+    /// show without it.
+    fn render_access_strip(&self, access: Access) -> impl IntoElement {
+        let (message, button) = describe_access(access);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .px(px(14.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(solid(theme::LINE))
+            .text_xs()
+            .child(
                 div()
-                    .id("access-button")
-                    .occlude()
-                    .px(px(14.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .bg(solid(if enabled { 0x3A6FF0 } else { theme::HOVER }))
-                    .text_color(solid(if enabled { 0xFFFFFF } else { theme::MUTED }))
-                    .when(enabled, |b| {
-                        b.cursor_pointer().hover(|b| b.bg(solid(0x4A7BFF)))
-                    })
-                    .on_click(move |_, _, cx| match access {
-                        Access::NeedsAsking => {
-                            store.update(cx, |store, cx| store.ask_for_access(cx))
-                        }
-                        Access::Refused => cx.open_url(
-                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
-                        ),
-                        _ => {}
-                    })
-                    .child(label)
-            }))
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(solid(theme::MUTED))
+                    .child(message),
+            )
+            .children(
+                button.map(|(label, enabled)| self.render_access_button(access, label, enabled)),
+            )
+    }
+
+    fn render_access_button(
+        &self,
+        access: Access,
+        label: &'static str,
+        enabled: bool,
+    ) -> impl IntoElement {
+        let store = self.store.clone();
+        div()
+            .id("access-button")
+            .occlude()
+            .flex_none()
+            .px(px(14.))
+            .py(px(7.))
+            .rounded(px(8.))
+            .bg(solid(if enabled { 0x3A6FF0 } else { theme::HOVER }))
+            .text_color(solid(if enabled { 0xFFFFFF } else { theme::MUTED }))
+            .when(enabled, |b| {
+                b.cursor_pointer().hover(|b| b.bg(solid(0x4A7BFF)))
+            })
+            .on_click(move |_, _, cx| match access {
+                Access::NeedsAsking => store.update(cx, |store, cx| store.ask_for_access(cx)),
+                Access::Refused => cx.open_url(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+                ),
+                _ => {}
+            })
+            .child(label)
+    }
+}
+
+/// What to say about calendar access, and the button that moves it on
+/// (its label, and whether it can be clicked).
+fn describe_access(access: Access) -> (&'static str, Option<(&'static str, bool)>) {
+    match access {
+        Access::Checking => ("Opening your calendars…", None),
+        Access::NeedsAsking => (
+            "Calenbear shows the calendars on this Mac. Nothing leaves it.",
+            Some(("Allow access", true)),
+        ),
+        Access::Asking => (
+            "Answer macOS's question to carry on.",
+            Some(("Waiting for macOS…", false)),
+        ),
+        Access::Refused => (
+            "Calenbear can't read your calendars. Turn it on in System Settings, Privacy & Security, Calendars.",
+            Some(("Open System Settings", true)),
+        ),
+        Access::Granted => ("", None),
+    }
+}
+
+/// Why there's no Google sign-in button, and where the OAuth client goes.
+fn describe_client_problem(problem: &ClientFileProblem) -> String {
+    let path = client_file_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "Calenbear's settings folder".into());
+    match problem {
+        ClientFileProblem::Missing => format!(
+            "Google sign-in isn't set up: put an OAuth client in {path} (see \"Google accounts\" in the README)."
+        ),
+        ClientFileProblem::Unreadable(_) => format!(
+            "Google sign-in isn't working: {problem}. It's at {path} (see \"Google accounts\" in the README)."
+        ),
     }
 }
 

@@ -15,7 +15,7 @@ mod tokens;
 pub use api::{Answer, GoogleError};
 pub use edit::EditableEvent;
 pub use oauth::{start_sign_in, PendingSignIn};
-pub use tokens::{forget_account, ClientFile};
+pub use tokens::{forget_account, ClientFile, ClientFileProblem};
 
 use calenbear_core::{CalendarEvent, CalendarInfo, EventDraft};
 
@@ -92,11 +92,20 @@ impl GoogleAccount {
 
     /// Answers the invite `event_id` (a `CalendarEvent::id` from this
     /// account) as you, and tells the organizer. `false` when you aren't
-    /// invited in this copy.
+    /// invited in this copy, or it's on a calendar other than your own (a
+    /// colleague's, where the entry changed would be theirs).
     pub fn answer(&self, event_id: &str, answer: Answer) -> Result<bool, GoogleError> {
         let (calendar, event) =
             convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
-        self.session.answer(&calendar, &event, answer)
+        if !convert::is_primary_calendar(&self.email, &calendar) {
+            return Ok(false);
+        }
+        self.session.answer(&calendar, &event, &self.email, answer)
+    }
+
+    /// The OAuth client it signed in with (`ClientFile::client_id`).
+    pub fn client_id(&self) -> &str {
+        self.session.client_id()
     }
 
     /// The event `event_id` (one of this account's) as it is in Google now,
@@ -105,7 +114,8 @@ impl GoogleAccount {
         let (calendar, event) =
             convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
         let read = self.session.get_event(&calendar, &event)?;
-        edit::to_editable(&read).ok_or_else(|| GoogleError::BadAnswer("no start or end".into()))
+        edit::to_editable(&read, &self.email)
+            .ok_or_else(|| GoogleError::BadAnswer("no start or end".into()))
     }
 
     /// Saves what `now` changes from `was` (as `read_for_editing` gave it),

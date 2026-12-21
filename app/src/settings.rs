@@ -104,6 +104,7 @@ mod tests {
             kind: CalendarKind::Regular,
             starts_hidden: false,
             writable: false,
+            account_kind: None,
         }
     }
 

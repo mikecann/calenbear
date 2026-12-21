@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 use calenbear_core::CalendarEvent;
 
+use crate::source::EventRead;
+
 #[derive(Clone, Debug)]
 pub enum MonthLoad {
     /// Being read. `stale` is the last read, shown until this one lands, so
@@ -30,7 +32,7 @@ pub enum MonthLoadEvent {
     /// A read finished.
     ReadFinished {
         generation: u64,
-        result: Result<Vec<CalendarEvent>, String>,
+        result: Result<EventRead, String>,
     },
 }
 
@@ -70,9 +72,22 @@ pub fn transition_month(
             }),
             MonthLoadEvent::ReadFinished { generation, result },
         ) if *reading == generation => Ok(match (result, stale) {
-            (Ok(events), _) => MonthLoad::Ready {
-                events: Rc::new(events),
-            },
+            // A calendar that couldn't be read this time keeps what it had,
+            // rather than its events vanishing; the sidebar says why.
+            (Ok(read), stale) => {
+                let mut events = read.events;
+                if let Some(stale) = stale {
+                    events.extend(
+                        stale
+                            .iter()
+                            .filter(|e| read.unread_calendar_ids.contains(&e.calendar_id))
+                            .cloned(),
+                    );
+                }
+                MonthLoad::Ready {
+                    events: Rc::new(events),
+                }
+            }
             // A read again that failed (Google out of reach for a moment)
             // keeps the last one; the sidebar says what went wrong.
             (Err(_), Some(events)) => MonthLoad::Ready {
@@ -132,7 +147,60 @@ mod tests {
     }
 
     fn finished(generation: u64, result: Result<Vec<CalendarEvent>, String>) -> MonthLoadEvent {
-        MonthLoadEvent::ReadFinished { generation, result }
+        MonthLoadEvent::ReadFinished {
+            generation,
+            result: result.map(|events| EventRead {
+                events,
+                unread_calendar_ids: Default::default(),
+            }),
+        }
+    }
+
+    fn event(id: &str, calendar: &str) -> CalendarEvent {
+        CalendarEvent {
+            id: id.into(),
+            invite_uid: None,
+            calendar_id: calendar.into(),
+            title: String::new(),
+            starts_at: 0,
+            ends_at: 60,
+            all_day: false,
+            location: None,
+            notes: None,
+            url: None,
+            participation: calenbear_core::Participation::NotInvited,
+            guests: Vec::new(),
+            editable: false,
+            busy_only: false,
+            answerable: false,
+        }
+    }
+
+    #[test]
+    fn a_calendar_that_failed_keeps_its_last_events() {
+        let ready = MonthLoad::Ready {
+            events: Rc::new(vec![
+                event("old-team", "team"),
+                event("old-home", "home"),
+                event("old-gone", "gone"),
+            ]),
+        };
+        let state = transition_month(Some(&ready), read(2)).unwrap();
+        let read = EventRead {
+            events: vec![event("new-home", "home")],
+            unread_calendar_ids: ["team".to_string()].into(),
+        };
+        let state = transition_month(
+            Some(&state),
+            MonthLoadEvent::ReadFinished {
+                generation: 2,
+                result: Ok(read),
+            },
+        )
+        .unwrap();
+        let mut ids: Vec<&str> = state.list_events().iter().map(|e| e.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["new-home", "old-team"]);
     }
 
     #[test]

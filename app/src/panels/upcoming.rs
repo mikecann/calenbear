@@ -66,8 +66,9 @@ impl Render for UpcomingPanel {
         // The dates move on at midnight.
         if self.wanted_from != Some(today) {
             self.wanted_from = Some(today);
+            let viewer = cx.entity_id();
             self.store.update(cx, |store, cx| {
-                store.want_dates(first.starts_at, last.ends_at, cx)
+                store.want_dates(viewer, first.starts_at, last.ends_at, cx)
             });
         }
         let store = self.store.read(cx);

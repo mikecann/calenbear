@@ -6,10 +6,13 @@ use crate::model::{CalendarEvent, MergedEvent, Participation};
 ///
 /// Two copies are the same occurrence when they share the invite's UID and
 /// start time (the UID alone would fold every week of a repeating meeting into
-/// one), or failing that when they start and end together and have the same
-/// title. A "Busy" block that starts and ends with a real event is that event
-/// seen through a free/busy-only share, and folds into it too. Copies in the
-/// same calendar are never folded: those are two real events.
+/// one), or, when either UID is unknown, when they start and end together and
+/// have the same title. Two copies with different known UIDs are different
+/// invites, however alike. A free/busy shadow (`CalendarEvent::busy_only`)
+/// that starts and ends with a real event is that event seen through a
+/// free/busy-only share, and folds into it too, but is never what's edited or
+/// answered. Copies in the same calendar are never folded: those are two
+/// real events.
 ///
 /// The result is in start order.
 pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
@@ -35,7 +38,12 @@ pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEven
             None => merged.push(MergedEvent {
                 calendar_ids: vec![event.calendar_id.clone()],
                 copy_ids: vec![event.id.clone()],
-                editable_id: event.editable.then(|| event.id.clone()),
+                editable_id: (event.editable && !event.busy_only).then(|| event.id.clone()),
+                answer_ids: if event.answerable && !event.busy_only {
+                    vec![event.id.clone()]
+                } else {
+                    Vec::new()
+                },
                 participation: event.participation,
                 shown: event,
             }),
@@ -57,23 +65,29 @@ fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
     if a.starts_at != b.starts_at || a.all_day != b.all_day {
         return false;
     }
-    if let (Some(uid_a), Some(uid_b)) = (&a.invite_uid, &b.invite_uid) {
-        if uid_a == uid_b {
-            return true;
-        }
-    }
+    let both_uids_known = match (&a.invite_uid, &b.invite_uid) {
+        (Some(uid_a), Some(uid_b)) if uid_a == uid_b => return true,
+        (Some(_), Some(_)) => true,
+        _ => false,
+    };
     if a.ends_at != b.ends_at {
         return false;
     }
-    let (title_a, title_b) = (normalize_title(&a.title), normalize_title(&b.title));
-    title_a == title_b || is_busy_block(&title_a) || is_busy_block(&title_b)
+    if a.busy_only || b.busy_only {
+        return true;
+    }
+    !both_uids_known && normalize_title(&a.title) == normalize_title(&b.title)
 }
 
 fn fold_copy_into(existing: &mut MergedEvent, mut copy: CalendarEvent) {
     existing.participation = existing.participation.max(copy.participation);
     let copy_is_better = is_better_copy(&copy, &existing.shown);
-    if existing.editable_id.is_none() && copy.editable {
+    // A shadow is shown at most, never changed or answered.
+    if existing.editable_id.is_none() && copy.editable && !copy.busy_only {
         existing.editable_id = Some(copy.id.clone());
+    }
+    if copy.answerable && !copy.busy_only {
+        existing.answer_ids.push(copy.id.clone());
     }
     if copy_is_better {
         share_guest_list(&mut copy, &existing.shown);
@@ -111,12 +125,12 @@ fn share_guest_list(shown: &mut CalendarEvent, other: &CalendarEvent) {
     }
 }
 
-/// A real title beats "Busy"; then an answered copy beats a declined one;
+/// A real event beats a free/busy shadow; then an answered copy beats a declined one;
 /// then more detail (place, notes, link) wins. Ties keep the first copy.
 fn is_better_copy(candidate: &CalendarEvent, current: &CalendarEvent) -> bool {
     let rank = |event: &CalendarEvent| {
         (
-            !is_busy_block(&normalize_title(&event.title)),
+            !event.busy_only,
             event.participation != Participation::Declined,
             event.detail_score(),
         )
@@ -130,10 +144,6 @@ fn normalize_title(title: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
-}
-
-fn is_busy_block(normalized_title: &str) -> bool {
-    normalized_title == "busy" || normalized_title.is_empty()
 }
 
 #[cfg(test)]
@@ -155,7 +165,15 @@ mod tests {
             participation: Participation::NotInvited,
             guests: Vec::new(),
             editable: false,
+            busy_only: false,
+            answerable: false,
         }
+    }
+
+    fn shadow(id: &str, calendar: &str, starts_at: i64, ends_at: i64) -> CalendarEvent {
+        let mut busy = event(id, calendar, "busy", starts_at, ends_at);
+        busy.busy_only = true;
+        busy
     }
 
     fn with_uid(mut event: CalendarEvent, uid: &str) -> CalendarEvent {
@@ -218,18 +236,74 @@ mod tests {
 
     #[test]
     fn folds_a_busy_block_into_the_real_event() {
-        let busy = event("b", "convex-free-busy", "busy", 100, 200);
-        let real = event("r", "gmail", "Interview - Riley", 100, 200);
+        let busy = with_uid(shadow("b", "convex-free-busy", 100, 200), "uid-busy");
+        let real = with_uid(
+            event("r", "gmail", "Interview - Riley", 100, 200),
+            "uid-r",
+        );
         let merged = merge_duplicate_invites(vec![busy, real]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].shown.title, "Interview - Riley");
     }
 
     #[test]
-    fn folds_matching_titles_without_a_shared_uid() {
+    fn a_shadow_is_never_what_is_edited_or_answered() {
+        // Sorted by calendar, the shadow comes first and starts the merge.
+        let mut busy = shadow("b", "a-free-busy", 100, 200);
+        busy.editable = true;
+        busy.answerable = true;
+        let mut real = event("r", "gmail", "Interview", 100, 200);
+        real.editable = true;
+        real.answerable = true;
+        let merged = merge_duplicate_invites(vec![busy, real]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].editable_id.as_deref(), Some("r"));
+        assert_eq!(merged[0].answer_ids, vec!["r"]);
+    }
+
+    #[test]
+    fn an_untitled_event_of_your_own_is_not_a_shadow() {
+        let mut untitled = event("u", "gmail", "", 100, 200);
+        untitled.editable = true;
+        let other = event("m", "convex", "Standup", 100, 200);
+        let merged = merge_duplicate_invites(vec![untitled, other]);
+        assert_eq!(merged.len(), 2);
+        let standup = merged.iter().find(|m| m.shown.id == "m").unwrap();
+        assert_eq!(standup.editable_id, None);
+    }
+
+    #[test]
+    fn folds_matching_titles_when_a_uid_is_unknown() {
         let a = with_uid(event("a", "gmail", "Team  Sync", 100, 200), "uid-a");
-        let b = with_uid(event("b", "convex", "team sync", 100, 200), "uid-b");
+        let b = event("b", "convex", "team sync", 100, 200);
         assert_eq!(merge_duplicate_invites(vec![a, b]).len(), 1);
+    }
+
+    #[test]
+    fn keeps_two_invites_with_different_uids_apart() {
+        // Two organisers' "Weekly sync" at the same time: one answer
+        // mustn't go to both.
+        let mut a = with_uid(event("a", "gmail", "Weekly sync", 100, 200), "uid-a");
+        a.answerable = true;
+        let mut b = with_uid(event("b", "convex", "Weekly sync", 100, 200), "uid-b");
+        b.answerable = true;
+        let merged = merge_duplicate_invites(vec![a, b]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().all(|m| m.answer_ids.len() == 1));
+    }
+
+    #[test]
+    fn answering_covers_every_answerable_copy() {
+        let mut personal = with_uid(event("p", "gmail", "Offsite", 100, 200), "uid-o");
+        personal.answerable = true;
+        let mac_copy = with_uid(event("m", "icloud", "Offsite", 100, 200), "uid-o");
+        let mut work = with_uid(event("w", "convex", "Offsite", 100, 200), "uid-o");
+        work.answerable = true;
+        let merged = merge_duplicate_invites(vec![personal, mac_copy, work]);
+        assert_eq!(merged.len(), 1);
+        let mut answered = merged[0].answer_ids.clone();
+        answered.sort();
+        assert_eq!(answered, vec!["p", "w"]);
     }
 
     #[test]

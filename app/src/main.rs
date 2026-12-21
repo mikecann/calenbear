@@ -14,6 +14,7 @@ mod notes_view;
 mod panels;
 mod settings;
 mod shell;
+mod sign_in;
 mod source;
 mod store;
 mod theme;

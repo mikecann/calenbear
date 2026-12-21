@@ -21,6 +21,7 @@ pub fn list_demo_calendars() -> Vec<CalendarInfo> {
         kind,
         starts_hidden: false,
         writable: kind == CalendarKind::Regular,
+        account_kind: None,
     };
     vec![
         calendar("me", "mike cann", PERSONAL, 0x5B8CFF, CalendarKind::Regular),
@@ -360,6 +361,10 @@ fn place_week(
             let start = Local
                 .from_local_datetime(&date.and_hms_opt(e.start.0, e.start.1, 0)?)
                 .earliest()?;
+            let sent_by_you = e
+                .guests
+                .iter()
+                .any(|&(_, email, _, organizer)| organizer && (email == PERSONAL || email == WORK));
             Some(CalendarEvent {
                 id: format!("demo-{tag}-{monday}-{index}"),
                 invite_uid: e.uid.map(str::to_string),
@@ -374,10 +379,9 @@ fn place_week(
                 participation: e.participation,
                 guests: list_demo_guests(e.guests, e.calendar),
                 // Yours: nobody's invited, or you sent the invites.
-                editable: e.participation == Participation::NotInvited
-                    || e.guests.iter().any(|&(_, email, _, organizer)| {
-                        organizer && (email == PERSONAL || email == WORK)
-                    }),
+                editable: e.participation == Participation::NotInvited || sent_by_you,
+                busy_only: e.calendar == "work-busy",
+                answerable: e.participation != Participation::NotInvited && !sent_by_you,
             })
         })
 }
@@ -448,5 +452,7 @@ fn all_day(
         participation: Participation::NotInvited,
         guests: Vec::new(),
         editable: ["me", "family"].contains(&calendar),
+        busy_only: false,
+        answerable: false,
     })
 }

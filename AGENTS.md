@@ -26,9 +26,9 @@ so it can move into Threadbear later.
 - Sign-in: two "Desktop app" OAuth clients named Calenbear, one per Google
   Cloud project, labelled in
   `~/Library/Application Support/Calenbear/google-client.json` (0600, not in
-  the repo): "Personal" in Mike's personal project (the connectors gateway's,
-  External, published) and "Convex" in the Convex account's project
-  `convex-cloud-project` (Internal), because Convex's Workspace blocks
+  the repo): "Personal" in Mike's personal Cloud project (External,
+  published) and "Convex" in a Cloud project owned by the Convex account
+  (Internal), because Convex's Workspace blocks
   apps from outside its own projects ("Access blocked: your institution's
   admin needs to review"). Refresh tokens are in the keychain ("Calenbear
   Google sign-in"), per address, with the client that got them.

@@ -60,9 +60,9 @@ cat > "$out/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSCalendarsFullAccessUsageDescription</key>
-  <string>Calenbear shows the calendars on this Mac in one week view. Nothing leaves your Mac.</string>
+  <string>Calenbear shows the calendars on this Mac in one week view. It never sends them anywhere.</string>
   <key>NSCalendarsUsageDescription</key>
-  <string>Calenbear shows the calendars on this Mac in one week view. Nothing leaves your Mac.</string>
+  <string>Calenbear shows the calendars on this Mac in one week view. It never sends them anywhere.</string>
 </dict>
 </plist>
 PLIST

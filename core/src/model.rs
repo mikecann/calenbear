@@ -15,14 +15,25 @@ pub struct CalendarInfo {
     /// don't show in Google either.
     #[serde(default)]
     pub starts_hidden: bool,
-    /// Its events can be changed from Calenbear: a Google calendar you own
-    /// or can edit. The Mac's calendars are read only.
+    /// Google lets you change its events: a Google calendar you own or can
+    /// edit. The Mac's calendars are read only.
     #[serde(default)]
     pub writable: bool,
+    /// Yours: your own Google calendar, or one you own, where a change is
+    /// made as you. Only events here are edited from Calenbear; on a
+    /// colleague's or a team's calendar you can merely write to, an event
+    /// organised from it isn't yours.
+    #[serde(default)]
+    pub owned: bool,
     /// For the Mac's calendars, the kind of account EventKit says it's in.
     /// `None` for Google's own and demo calendars.
     #[serde(default)]
     pub account_kind: Option<AccountKind>,
+    /// For the Mac's calendars, EventKit's id for the account, so two
+    /// accounts with the same name stay apart. Empty for Google's own and
+    /// demo calendars.
+    #[serde(default)]
+    pub account_id: String,
 }
 
 /// The kind of account one of the Mac's calendars is in, as EventKit has it.
@@ -108,8 +119,8 @@ pub struct CalendarEvent {
     /// The guest list, empty for an event with no guests.
     #[serde(default)]
     pub guests: Vec<Guest>,
-    /// Yours to change from Calenbear: you made it (or nobody's invited),
-    /// on a calendar you can write to.
+    /// Yours to change from Calenbear: the organiser's copy (or nobody's
+    /// invited), on a calendar of yours (`CalendarInfo::owned`).
     #[serde(default)]
     pub editable: bool,
     /// Times only, from a calendar you can see but not change with no title
@@ -121,6 +132,14 @@ pub struct CalendarEvent {
     /// your own calendar, with you on its guest list.
     #[serde(default)]
     pub answerable: bool,
+    /// The organiser's own copy, and the organiser is you: read from a
+    /// calendar of yours that the event was organised from.
+    #[serde(default)]
+    pub organised_by_you: bool,
+    /// Read from Google itself rather than the Mac's calendar store, whose
+    /// copy can lag behind.
+    #[serde(default)]
+    pub from_google: bool,
 }
 
 impl CalendarEvent {
@@ -144,7 +163,8 @@ pub struct MergedEvent {
     /// Every copy's `CalendarEvent::id`, the shown one first: answering an
     /// invite sent to two of your addresses answers both.
     pub copy_ids: Vec<String>,
-    /// The copy that editing changes: the first one that's yours to change.
+    /// The copy that editing changes: the organiser's copy of your own
+    /// event, or else the first one that's yours to change.
     pub editable_id: Option<String>,
     /// The copies answering the invite answers (`CalendarEvent::answerable`).
     pub answer_ids: Vec<String>,

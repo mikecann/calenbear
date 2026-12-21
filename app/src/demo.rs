@@ -21,7 +21,9 @@ pub fn list_demo_calendars() -> Vec<CalendarInfo> {
         kind,
         starts_hidden: false,
         writable: kind == CalendarKind::Regular,
+        owned: kind == CalendarKind::Regular,
         account_kind: None,
+        account_id: String::new(),
     };
     vec![
         calendar("me", "mike cann", PERSONAL, 0x5B8CFF, CalendarKind::Regular),
@@ -382,6 +384,8 @@ fn place_week(
                 editable: e.participation == Participation::NotInvited || sent_by_you,
                 busy_only: e.calendar == "work-busy",
                 answerable: e.participation != Participation::NotInvited && !sent_by_you,
+                organised_by_you: e.participation == Participation::NotInvited || sent_by_you,
+                from_google: false,
             })
         })
 }
@@ -454,5 +458,7 @@ fn all_day(
         editable: ["me", "family"].contains(&calendar),
         busy_only: false,
         answerable: false,
+        organised_by_you: false,
+        from_google: false,
     })
 }

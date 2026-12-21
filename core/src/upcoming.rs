@@ -84,6 +84,8 @@ mod tests {
                 editable: false,
                 busy_only: false,
                 answerable: false,
+                organised_by_you: false,
+                from_google: false,
             },
             calendar_ids: vec!["c".into()],
             copy_ids: Vec::new(),

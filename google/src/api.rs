@@ -384,6 +384,13 @@ impl Session {
         })
     }
 
+    /// The account's entry for one calendar in its list (with its
+    /// `accessRole`).
+    pub fn get_calendar(&self, calendar_id: &str) -> Result<Value, GoogleError> {
+        let url = format!("{CALENDAR}/users/me/calendarList/{}", segment(calendar_id));
+        self.with_token(|token| get(&self.agent, token, &url, &[]))
+    }
+
     pub fn get_event(&self, calendar_id: &str, event_id: &str) -> Result<Value, GoogleError> {
         let url = event_url(calendar_id, event_id);
         self.with_token(|token| get(&self.agent, token, &url, &[]))

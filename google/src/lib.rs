@@ -114,8 +114,11 @@ impl GoogleAccount {
         let (calendar, event) =
             convert::google_event_id(&self.email, event_id).ok_or(GoogleError::NotThisAccount)?;
         let read = self.session.get_event(&calendar, &event)?;
-        // As it is now: its organizer may have changed since it was listed.
-        if !convert::is_yours_to_edit(&self.email, &calendar, &read) {
+        // As they are now: its organizer, or your role on the calendar, may
+        // have changed since it was listed.
+        let owned =
+            convert::to_calendar_info(&self.email, &self.session.get_calendar(&calendar)?).owned;
+        if !convert::is_yours_to_edit(&self.email, &calendar, owned, &read) {
             return Err(GoogleError::NotYours);
         }
         edit::to_editable(&read, &self.email)

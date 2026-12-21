@@ -117,7 +117,7 @@ fn build_report() -> Value {
         );
         let mac_ids: HashSet<String> = mac_calendars
             .iter()
-            .filter(|c| groups.contains_key(&c.account))
+            .filter(|c| groups.contains_key(&c.account_id))
             .filter(|c| shown.iter().any(|g| g.title == c.title))
             .map(|c| c.id.clone())
             .collect();

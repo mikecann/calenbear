@@ -127,7 +127,8 @@ static NSString *account_kind_of(EKSource *source) {
   }
 }
 
-// Every event calendar: [{id, title, account, color, kind, account_kind}].
+// Every event calendar: [{id, title, account, account_id, color, kind,
+// account_kind}].
 char *calenbear_copy_calendars_json(void) {
   @autoreleasepool {
     EKEventStore *store = shared_store();
@@ -138,6 +139,7 @@ char *calenbear_copy_calendars_json(void) {
           @"id" : calendar.calendarIdentifier ?: @"",
           @"title" : calendar.title ?: @"",
           @"account" : calendar.source.title ?: @"",
+          @"account_id" : calendar.source.sourceIdentifier ?: @"",
           @"color" : rgb_of(calendar.CGColor),
           @"kind" : kind_of(calendar),
           @"account_kind" : account_kind_of(calendar.source),

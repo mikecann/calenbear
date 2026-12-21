@@ -84,8 +84,20 @@ pub(crate) fn to_calendar_info(email: &str, calendar: &Value) -> CalendarInfo {
             && calendar["primary"].as_bool() != Some(true),
         writable: matches!(calendar["accessRole"].as_str(), Some("owner" | "writer"))
             && kind == CalendarKind::Regular,
+        owned: is_owned(email, google_id, calendar) && kind == CalendarKind::Regular,
         account_kind: None,
+        account_id: String::new(),
     }
+}
+
+/// Whether a calendar in the account's list is the account's own: its
+/// primary, or one it owns that isn't a colleague's primary (who can give
+/// you their own calendar's owner role).
+fn is_owned(email: &str, google_id: &str, calendar: &Value) -> bool {
+    is_primary_calendar(email, google_id)
+        || calendar["primary"].as_bool() == Some(true)
+        || (calendar["accessRole"].as_str() == Some("owner")
+            && !is_someone_elses_calendar(email, google_id))
 }
 
 fn read_color(hex: Option<&str>) -> Option<u32> {
@@ -156,22 +168,43 @@ pub(crate) fn to_calendar_event(
         url: read_call_link(event),
         participation,
         guests,
-        editable: calendar.writable && is_yours_to_edit(email, google_calendar, event),
+        editable: is_yours_to_edit(email, google_calendar, calendar.owned, event),
         busy_only,
         answerable,
+        organised_by_you: is_organisers_copy(email, google_calendar, calendar.owned, event),
+        from_google: true,
     })
 }
 
-/// Whether the copy of `event` on `google_calendar` is yours to change, as
-/// far as the event says (the calendar must also be one you can write to):
-/// you organised it, it's on a calendar of yours (your primary, or a
-/// secondary one) rather than a colleague's, and it's an ordinary event.
-/// Your own meeting's copy on a colleague's calendar isn't: changing it
-/// there would change it as them.
-pub(crate) fn is_yours_to_edit(email: &str, google_calendar: &str, event: &Value) -> bool {
-    !is_someone_elses_calendar(email, google_calendar)
-        && is_organizer_you(email, google_calendar, event)
-        && is_ordinary(event)
+/// Whether the copy of `event` on `google_calendar` (`owned` when it's
+/// yours, `CalendarInfo::owned`) is yours to change: it's the organiser's
+/// copy on a calendar of yours, and an ordinary event. Not your meeting's
+/// copy on a colleague's calendar (changing it there would change it as
+/// them), nor a teammate's event on a team calendar you can merely write
+/// to, nor the guest's copy on another of your calendars you invited.
+pub(crate) fn is_yours_to_edit(
+    email: &str,
+    google_calendar: &str,
+    owned: bool,
+    event: &Value,
+) -> bool {
+    is_organisers_copy(email, google_calendar, owned, event) && is_ordinary(event)
+}
+
+/// Whether this is the organiser's own copy of an event you organised:
+/// read from a calendar of yours (`owned`) that it was organised from.
+/// Google's `organizer.self` says the calendar read is the organiser's (it's
+/// about the calendar, not you); your address as organiser on your primary
+/// says the same. An event with no organizer is the calendar's own.
+fn is_organisers_copy(email: &str, google_calendar: &str, owned: bool, event: &Value) -> bool {
+    let organizer = &event["organizer"];
+    owned
+        && (organizer.is_null()
+            || organizer["self"].as_bool() == Some(true)
+            || (is_primary_calendar(email, google_calendar)
+                && organizer["email"]
+                    .as_str()
+                    .is_some_and(|address| address.eq_ignore_ascii_case(email))))
 }
 
 /// Whether you organised the event: it's your address, or it was organised
@@ -549,6 +582,42 @@ mod tests {
         assert!(!to_calendar_event(ME, &theirs, &yours).unwrap().editable);
         let mine = to_calendar_info(ME, &json!({"id": ME, "accessRole": "owner"}));
         assert!(to_calendar_event(ME, &mine, &yours).unwrap().editable);
+    }
+
+    #[test]
+    fn a_teammates_event_on_a_team_calendar_you_can_write_to_isnt_yours() {
+        const TEAM: &str = "team123@group.calendar.google.com";
+        let team = to_calendar_info(ME, &json!({"id": TEAM, "accessRole": "writer"}));
+        assert!(team.writable && !team.owned);
+        let when = json!({"dateTime": "2026-12-17T08:00:00+08:00"});
+        // Organised from the team calendar, so Google marks it `self`.
+        let theirs = json!({"id": "t", "summary": "Planning", "start": when, "end": when,
+            "organizer": {"email": TEAM, "self": true}});
+        let converted = to_calendar_event(ME, &team, &theirs).unwrap();
+        assert!(!converted.editable);
+        assert!(!converted.organised_by_you);
+        assert!(!is_yours_to_edit(ME, TEAM, team.owned, &theirs));
+    }
+
+    #[test]
+    fn your_meeting_is_edited_from_the_organisers_copy_not_a_calendar_you_invited() {
+        const GYM: &str = "gym@group.calendar.google.com";
+        let primary = to_calendar_info(
+            ME,
+            &json!({"id": ME, "accessRole": "owner", "primary": true}),
+        );
+        let gym = to_calendar_info(ME, &json!({"id": GYM, "accessRole": "owner"}));
+        let when = json!({"dateTime": "2026-12-17T08:00:00+08:00"});
+        let organisers = json!({"id": "m", "summary": "Run", "start": when, "end": when,
+            "organizer": {"email": ME, "self": true},
+            "attendees": [{"email": GYM, "responseStatus": "accepted"}]});
+        let invited = json!({"id": "m", "summary": "Run", "start": when, "end": when,
+            "organizer": {"email": ME},
+            "attendees": [{"email": GYM, "self": true, "responseStatus": "accepted"}]});
+        let organisers = to_calendar_event(ME, &primary, &organisers).unwrap();
+        assert!(organisers.editable && organisers.organised_by_you);
+        let invited = to_calendar_event(ME, &gym, &invited).unwrap();
+        assert!(!invited.editable && !invited.organised_by_you);
     }
 
     #[test]

@@ -472,11 +472,13 @@ impl CalendarStore {
         &self.answering
     }
 
-    /// Whether `event` can be answered from here: an invite to you with a
-    /// copy that can be answered (from Google, on your own calendar; or demo
-    /// data, where answers stay in memory).
+    /// Whether `event` can be answered from here: it has a copy that's an
+    /// invite to you that can be answered (from Google, on your own
+    /// calendar; or demo data, where answers stay in memory). Whatever the
+    /// merged event says of where you stand: your own event that your other
+    /// address declined is still that address's to answer again.
     pub fn can_answer(&self, event: &MergedEvent) -> bool {
-        event.participation != Participation::NotInvited && !event.answer_ids.is_empty()
+        !event.answer_ids.is_empty()
     }
 
     /// Whether some of `event`'s answerable copies already have `choice`

@@ -7,14 +7,16 @@ use crate::model::{CalendarEvent, MergedEvent, Participation};
 /// Two copies are the same occurrence when they share the invite's UID and
 /// start time (the UID alone would fold every week of a repeating meeting into
 /// one), or, when either UID is unknown, when they start and end together and
-/// have the same title. A copy joins a group when it's the same occurrence as
-/// any copy in it, and never when the group would then hold two different
-/// known UIDs: those are different invites, however alike, and one answer
-/// mustn't go to both. A free/busy shadow (`CalendarEvent::busy_only`) that
-/// starts and ends with a real event is that event seen through a
-/// free/busy-only share, and folds into it too, but is never what's edited or
-/// answered, and doesn't change where you stand on it. Copies in the same
-/// calendar are never folded: those are two real events.
+/// have the same title. A group holds at most one real meeting: a real copy
+/// joins only when it's the same occurrence as a real copy already in it,
+/// and never when the group would then hold two different known UIDs (those
+/// are different invites, however alike, and one answer mustn't go to
+/// both). A free/busy shadow (`CalendarEvent::busy_only`) that starts and
+/// ends with a real event is that event seen through a free/busy-only
+/// share, and folds into it, but it never links two real copies: it says
+/// nothing about which meeting it is. It's never what's edited or answered,
+/// and doesn't change where you stand. Copies in the same calendar are
+/// never folded: those are two real events.
 ///
 /// The result is in start order.
 pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
@@ -50,17 +52,27 @@ pub fn list_visible_events(events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
         .collect()
 }
 
-/// Whether `event` is another copy of the occurrence `group` holds.
+/// Whether `event` is another copy of the occurrence `group` holds. A
+/// shadow joins a group it lines up with; a real copy only matches the
+/// group's real copies (or, when it has none yet, its shadows), so a
+/// shadow can't bridge two meetings that happen to share its times.
 fn can_join(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
     let is_other_invite = |copy: &CalendarEvent| {
         !copy.busy_only
             && !event.busy_only
             && matches!((&copy.invite_uid, &event.invite_uid), (Some(a), Some(b)) if a != b)
     };
+    if group
+        .iter()
+        .any(|copy| copy.calendar_id == event.calendar_id || is_other_invite(copy))
+    {
+        return false;
+    }
+    let has_real = group.iter().any(|copy| !copy.busy_only);
     group
         .iter()
-        .all(|copy| copy.calendar_id != event.calendar_id && !is_other_invite(copy))
-        && group.iter().any(|copy| is_same_occurrence(copy, event))
+        .filter(|copy| event.busy_only || !has_real || !copy.busy_only)
+        .any(|copy| is_same_occurrence(copy, event))
 }
 
 fn is_same_occurrence(a: &CalendarEvent, b: &CalendarEvent) -> bool {
@@ -98,11 +110,10 @@ fn merge_group(mut copies: Vec<CalendarEvent>) -> Option<MergedEvent> {
     // A shadow is shown at most, never changed or answered.
     let real = || copies.iter().filter(|copy| !copy.busy_only);
     // Your own organiser's copy first, then any other copy that's yours.
-    let organised = |copy: &CalendarEvent| copy.guests.iter().any(|g| g.is_me && g.organizer);
     let editable: Vec<&CalendarEvent> = real().filter(|copy| copy.editable).collect();
     let editable_id = editable
         .iter()
-        .find(|copy| organised(copy))
+        .find(|copy| copy.organised_by_you)
         .or(editable.first())
         .map(|copy| copy.id.clone());
     let answer_ids = real()
@@ -121,12 +132,14 @@ fn merge_group(mut copies: Vec<CalendarEvent>) -> Option<MergedEvent> {
 }
 
 /// Where you stand on an occurrence: the best answer among the copies that
-/// say (invites to you, and your own event). A copy that doesn't (a
-/// free/busy shadow, a copy you're not on the guest list of) can't bring
-/// back a meeting you declined. Declined only when every copy that says is.
+/// say (invites to you, and the organiser's copy of your own event). A copy
+/// that doesn't (a free/busy shadow, a copy you're not on the guest list
+/// of, a colleague's event you merely can change) can't bring back a
+/// meeting you declined. Declined only when every copy that says is.
 fn find_participation(copies: &[CalendarEvent]) -> Option<Participation> {
     let says = |copy: &&CalendarEvent| {
-        !copy.busy_only && (copy.participation != Participation::NotInvited || copy.editable)
+        !copy.busy_only
+            && (copy.participation != Participation::NotInvited || copy.organised_by_you)
     };
     copies
         .iter()
@@ -160,13 +173,16 @@ fn share_guest_list(shown: &mut CalendarEvent, other: &CalendarEvent) {
     }
 }
 
-/// A real event beats a free/busy shadow; then an answered copy beats a declined one;
-/// then more detail (place, notes, link) wins. Ties keep the first copy.
+/// A real event beats a free/busy shadow; then an answered copy beats a
+/// declined one; then a copy read from Google beats the Mac store's copy of
+/// it, which can lag behind (an edit just saved shows at once); then more
+/// detail (place, notes, link) wins. Ties keep the first copy.
 fn is_better_copy(candidate: &CalendarEvent, current: &CalendarEvent) -> bool {
     let rank = |event: &CalendarEvent| {
         (
             !event.busy_only,
             event.participation != Participation::Declined,
+            event.from_google,
             event.detail_score(),
         )
     };
@@ -202,6 +218,8 @@ mod tests {
             editable: false,
             busy_only: false,
             answerable: false,
+            organised_by_you: false,
+            from_google: false,
         }
     }
 
@@ -368,29 +386,67 @@ mod tests {
     fn your_own_event_stays_however_your_other_address_answered() {
         let mut organised = with_uid(event("o", "gmail", "Dinner", 100, 200), "uid-d");
         organised.editable = true;
+        organised.organised_by_you = true;
         let mut declined = with_uid(event("d", "work", "Dinner", 100, 200), "uid-d");
         declined.participation = Participation::Declined;
+        declined.answerable = true;
         let merged = merge_duplicate_invites(vec![organised, declined]);
         assert_eq!(merged[0].participation, Participation::NotInvited);
+        // Your work address can still change its mind.
+        assert_eq!(merged[0].answer_ids, vec!["d"]);
     }
 
     #[test]
     fn editing_prefers_the_organisers_copy() {
-        use crate::model::{Guest, GuestAnswer};
         let mut other = with_uid(event("a", "a-second", "Review", 100, 200), "uid-r");
         other.editable = true;
         let mut organiser = with_uid(event("b", "b-primary", "Review", 100, 200), "uid-r");
         organiser.editable = true;
-        organiser.guests = vec![Guest {
-            name: None,
-            email: Some("me@x.example".into()),
-            answer: GuestAnswer::Accepted,
-            optional: false,
-            organizer: true,
-            is_me: true,
-        }];
+        organiser.organised_by_you = true;
         let merged = merge_duplicate_invites(vec![other, organiser]);
         assert_eq!(merged[0].editable_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_shadow_never_joins_two_meetings_together() {
+        // Sorted by calendar: the shadow first, then a UID-less event of
+        // yours, then an invite, all at its times.
+        let busy = shadow("b", "a-free-busy", 100, 200);
+        let dentist = event("d", "b-mac", "Dentist", 100, 200);
+        let mut standup = with_uid(event("s", "c-gmail", "Standup", 100, 200), "uid-s");
+        standup.answerable = true;
+        let merged = merge_duplicate_invites(vec![busy, dentist, standup]);
+        assert_eq!(merged.len(), 2);
+        let standup = merged.iter().find(|m| m.shown.id == "s").unwrap();
+        assert_eq!(standup.copy_ids, vec!["s"]);
+        let dentist = merged.iter().find(|m| m.shown.id == "d").unwrap();
+        assert_eq!(dentist.copy_ids, vec!["d", "b"]);
+        assert!(dentist.answer_ids.is_empty());
+    }
+
+    #[test]
+    fn editability_alone_cant_undo_a_decline() {
+        // A colleague's event on a team calendar you can change, and your
+        // own declined invite to the same meeting.
+        let mut team = with_uid(event("t", "team", "Planning", 100, 200), "uid-p");
+        team.editable = true;
+        let mut declined = with_uid(event("d", "gmail", "Planning", 100, 200), "uid-p");
+        declined.participation = Participation::Declined;
+        let merged = merge_duplicate_invites(vec![team, declined]);
+        assert_eq!(merged[0].participation, Participation::Declined);
+    }
+
+    #[test]
+    fn googles_copy_is_shown_over_the_macs_copy_of_it() {
+        // The Mac store's copy sorts first and says as much, but may be
+        // from before an edit.
+        let mut mac = with_uid(event("M", "0-mac", "Review", 100, 200), "uid-r");
+        mac.location = Some("Room 1".into());
+        let mut google = with_uid(event("g", "google", "Review", 100, 200), "uid-r");
+        google.location = Some("Room 2".into());
+        google.from_google = true;
+        let merged = merge_duplicate_invites(vec![mac, google]);
+        assert_eq!(merged[0].shown.id, "g");
     }
 
     #[test]

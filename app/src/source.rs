@@ -211,12 +211,12 @@ impl MacSource {
             .unwrap_or_default();
         let groups = find_google_groups(mac, &google);
         mac.iter()
-            .filter(|c| groups.contains_key(&c.account))
-            .map(|c| {
+            .filter_map(|c| {
                 // Named after the address it is, for matching by title.
+                let email = groups.get(&c.account_id)?;
                 let mut c = c.clone();
-                c.account = groups[&c.account].clone();
-                c
+                c.account = email.clone();
+                Some(c)
             })
             .collect()
     }
@@ -531,24 +531,27 @@ fn run_bounded<J: Sync, R: Send>(
     done.into_iter().map(|(_, result)| result).collect()
 }
 
-/// Which of the Mac store's accounts (by its name for them) is which
-/// signed-in Google account: a CalDAV account (as the Mac adds Google ones)
-/// named after the address. Nothing weaker counts: an account taken for
-/// Google wrongly is hidden whole, while one missed only shows its events
-/// twice, and the merge folds most of those. So a Google account the Mac
-/// calls "Google" is left showing, as are Fastmail, Nextcloud and iCloud
-/// with calendars named like Google's.
+/// Which of the Mac store's accounts (by EventKit's id for them,
+/// `CalendarInfo::account_id`) is which signed-in Google account: a CalDAV
+/// account (as the Mac adds Google ones) named after the address. Nothing
+/// weaker counts: an account taken for Google wrongly is hidden whole,
+/// while one missed only shows its events twice, and the merge folds most
+/// of those. So a Google account the Mac calls "Google" is left showing, as
+/// are Fastmail, Nextcloud and iCloud with calendars named like Google's,
+/// and any other kind of account that happens to share the address's name.
 pub fn find_google_groups(
     mac: &[CalendarInfo],
     google: &BTreeMap<String, Vec<CalendarInfo>>,
 ) -> BTreeMap<String, String> {
     mac.iter()
-        .filter(|calendar| calendar.account_kind == Some(AccountKind::CalDav))
+        .filter(|calendar| {
+            calendar.account_kind == Some(AccountKind::CalDav) && !calendar.account_id.is_empty()
+        })
         .filter_map(|calendar| {
             let email = google
                 .keys()
                 .find(|email| calendar.account.eq_ignore_ascii_case(email))?;
-            Some((calendar.account.clone(), email.clone()))
+            Some((calendar.account_id.clone(), email.clone()))
         })
         .collect()
 }
@@ -567,7 +570,9 @@ mod tests {
             kind: CalendarKind::Regular,
             starts_hidden: false,
             writable: false,
+            owned: false,
             account_kind: Some(AccountKind::CalDav),
+            account_id: format!("source-{account}"),
         }
     }
 
@@ -594,7 +599,30 @@ mod tests {
         )]);
         assert_eq!(
             find_google_groups(&mac, &google),
-            BTreeMap::from([("Me@Home.example".to_string(), "me@home.example".to_string())])
+            BTreeMap::from([(
+                "source-Me@Home.example".to_string(),
+                "me@home.example".to_string()
+            )])
+        );
+    }
+
+    #[test]
+    fn only_the_google_account_itself_is_taken_not_others_named_alike() {
+        // An Exchange account the Mac also names after the address.
+        let mut exchange = calendar("x", "Calendar", "me@home.example");
+        exchange.account_kind = Some(AccountKind::Exchange);
+        exchange.account_id = "source-exchange".into();
+        let mac = [calendar("f", "Calendar", "me@home.example"), exchange];
+        let google = BTreeMap::from([(
+            "me@home.example".to_string(),
+            vec![calendar("g", "Calendar", "me@home.example")],
+        )]);
+        assert_eq!(
+            find_google_groups(&mac, &google),
+            BTreeMap::from([(
+                "source-me@home.example".to_string(),
+                "me@home.example".to_string()
+            )])
         );
     }
 

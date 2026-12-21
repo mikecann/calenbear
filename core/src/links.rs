@@ -61,55 +61,56 @@ pub fn find_link_host(url: &str) -> String {
     }
 }
 
-/// The call service a link joins a meeting on, by its real host and a
-/// path that's a meeting's: `zoom.us/download` is a link to Zoom, not a
-/// call.
+/// The call service a link is to, by its real host, unless it's plainly
+/// one of the site's own pages rather than a meeting: its home page, or
+/// one like `zoom.us/download`. Meeting links come in too many shapes
+/// (Zoom's `/j/`, `/wc/`, `/webinar/register/`, Teams' launcher) to list.
 pub fn find_call_service(url: &str) -> Option<CallService> {
     let parsed = url::Url::parse(url.trim()).ok()?;
     let host = parsed.host_str()?.trim_start_matches("www.");
-    let segments: Vec<&str> = parsed
-        .path_segments()
-        .map(|s| s.filter(|segment| !segment.is_empty()).collect())
-        .unwrap_or_default();
-    let is_zoom_meeting =
-        || matches!(segments.as_slice(), [kind, _, ..] if ["j", "s", "w", "my"].contains(kind));
-    let is_meet_meeting = || match segments.as_slice() {
-        [code] => is_meet_code(code),
-        ["lookup", _] => true,
-        _ => false,
-    };
-    let is_teams_meeting = || {
-        matches!(
-            segments.as_slice(),
-            ["l", "meetup-join", _, ..] | ["meet", _, ..]
+    let (service, site_pages): (CallService, &[&str]) = if is_on_domain(host, "zoom.us") {
+        (
+            CallService::Zoom,
+            &[
+                "download",
+                "pricing",
+                "signin",
+                "signup",
+                "support",
+                "contact",
+                "about",
+                "plans",
+                "product",
+                "products",
+                "resources",
+                "blog",
+            ],
         )
-    };
-    // A room's name, not one of the site's own pages.
-    let is_whereby_room = || {
-        matches!(segments.as_slice(), [room, ..]
-            if !["download", "information", "pricing", "login", "signup", "user", "blog"]
-                .contains(room))
-    };
-    if is_on_domain(host, "zoom.us") && is_zoom_meeting() {
-        Some(CallService::Zoom)
-    } else if host.eq_ignore_ascii_case("meet.google.com") && is_meet_meeting() {
-        Some(CallService::GoogleMeet)
-    } else if is_on_domain(host, "teams.microsoft.com") && is_teams_meeting() {
-        Some(CallService::Teams)
-    } else if is_on_domain(host, "whereby.com") && is_whereby_room() {
-        Some(CallService::Whereby)
+    } else if host.eq_ignore_ascii_case("meet.google.com") {
+        (CallService::GoogleMeet, &[])
+    } else if is_on_domain(host, "teams.microsoft.com") {
+        (CallService::Teams, &["download", "downloads"])
+    } else if is_on_domain(host, "whereby.com") {
+        (
+            CallService::Whereby,
+            &[
+                "download",
+                "information",
+                "pricing",
+                "login",
+                "signup",
+                "user",
+                "blog",
+            ],
+        )
     } else {
-        None
-    }
-}
-
-/// A Google Meet code: "abc-defg-hij".
-fn is_meet_code(code: &str) -> bool {
-    let parts: Vec<&str> = code.split('-').collect();
-    parts.iter().map(|p| p.len()).eq([3, 4, 3])
-        && parts
-            .iter()
-            .all(|p| p.chars().all(|c| c.is_ascii_alphabetic()))
+        return None;
+    };
+    let first = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))?
+        .to_ascii_lowercase();
+    (!site_pages.contains(&first.as_str())).then_some(service)
 }
 
 /// Whether a link is a video call, for the Join button in Upcoming.
@@ -155,26 +156,30 @@ mod tests {
     }
 
     #[test]
-    fn only_a_meetings_link_is_a_call() {
+    fn any_link_to_a_call_service_but_its_own_pages_is_a_call() {
         for link in [
             "https://zoom.us/j/123456789",
             "https://example.zoom.us/s/123?pwd=x",
-            "https://zoom.us/w/123",
             "https://zoom.us/my/sam.rivera",
+            "https://zoom.us/wc/123456789/join",
+            "https://zoom.us/wc/join/123456789",
+            "https://example.zoom.us/webinar/register/WN_abc",
+            "https://example.zoom.us/meeting/register/tZabc",
             "https://meet.google.com/abc-defg-hij?authuser=0",
+            "https://meet.google.com/new",
             "https://meet.google.com/lookup/abcdef",
             "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x/0?context=y",
-            "https://teams.microsoft.com/meet/123?p=x",
+            "https://teams.microsoft.com/dl/launcher/launcher.html?url=%2F_%23%2Fl%2Fmeetup-join%2F19%3Ameeting_x",
             "https://whereby.com/sams-room",
         ] {
             assert!(is_call_link(link), "{link}");
         }
         for link in [
-            "https://zoom.us/download",
+            "https://zoom.us",
             "https://zoom.us/",
-            "https://zoom.us/j/",
+            "https://zoom.us/download",
+            "https://www.zoom.us/Pricing",
             "https://meet.google.com/",
-            "https://meet.google.com/new",
             "https://teams.microsoft.com/downloads",
             "https://whereby.com/",
             "https://whereby.com/pricing",

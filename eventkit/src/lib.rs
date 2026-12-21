@@ -12,6 +12,7 @@ extern "C" {
     fn calenbear_copy_calendars_json() -> *mut c_char;
     fn calenbear_copy_events_json(starts_at: f64, ends_at: f64) -> *mut c_char;
     fn calenbear_free_string(text: *mut c_char);
+    fn calenbear_reset_store();
 }
 
 /// Whether Calenbear may read the calendars, as macOS has it.
@@ -85,6 +86,13 @@ pub fn watch_changes(changed: impl Fn() + Send + Sync + 'static) {
     let boxed: Box<ChangeCallback> = Box::new(Box::new(changed));
     // SAFETY: the context is leaked on purpose, as the observer lasts as long as the app.
     unsafe { calenbear_watch_changes(trampoline, Box::into_raw(boxed).cast()) };
+}
+
+/// Drops what the store has cached, so calendars it couldn't see before
+/// (access turned on in System Settings while running) are read afresh.
+pub fn reset_store() {
+    // SAFETY: a plain C call with no arguments; the shim locks the store.
+    unsafe { calenbear_reset_store() };
 }
 
 pub fn list_calendars() -> Result<Vec<CalendarInfo>, ReadError> {

@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+// One store for the app. EKEventStore isn't safe to read from several
+// threads at once, and Calenbear reads months in parallel, so every read goes
+// through @synchronized(store), objects read from it included.
 static EKEventStore *shared_store(void) {
   static EKEventStore *store;
   static dispatch_once_t once;
@@ -20,6 +23,15 @@ static EKEventStore *shared_store(void) {
     store = [[EKEventStore alloc] init];
   });
   return store;
+}
+
+// Drops what the store has cached, for after access is turned on in System
+// Settings while Calenbear runs.
+void calenbear_reset_store(void) {
+  EKEventStore *store = shared_store();
+  @synchronized(store) {
+    [store reset];
+  }
 }
 
 // 0 not asked yet, 1 restricted, 2 denied, 3 full access, 4 write only.
@@ -96,18 +108,41 @@ static NSString *kind_of(EKCalendar *calendar) {
   }
 }
 
-// Every event calendar: [{id, title, account, color, kind}].
+// The kind of account, as core's AccountKind names it. Google accounts
+// added to the Mac are CalDAV, as iCloud is.
+static NSString *account_kind_of(EKSource *source) {
+  switch (source.sourceType) {
+    case EKSourceTypeLocal:
+      return @"Local";
+    case EKSourceTypeExchange:
+      return @"Exchange";
+    case EKSourceTypeCalDAV:
+      return @"CalDav";
+    case EKSourceTypeSubscribed:
+      return @"Subscribed";
+    case EKSourceTypeBirthdays:
+      return @"Birthdays";
+    default:
+      return @"Other";
+  }
+}
+
+// Every event calendar: [{id, title, account, color, kind, account_kind}].
 char *calenbear_copy_calendars_json(void) {
   @autoreleasepool {
+    EKEventStore *store = shared_store();
     NSMutableArray *out = [NSMutableArray array];
-    for (EKCalendar *calendar in [shared_store() calendarsForEntityType:EKEntityTypeEvent]) {
-      [out addObject:@{
-        @"id" : calendar.calendarIdentifier ?: @"",
-        @"title" : calendar.title ?: @"",
-        @"account" : calendar.source.title ?: @"",
-        @"color" : rgb_of(calendar.CGColor),
-        @"kind" : kind_of(calendar),
-      }];
+    @synchronized(store) {
+      for (EKCalendar *calendar in [store calendarsForEntityType:EKEntityTypeEvent]) {
+        [out addObject:@{
+          @"id" : calendar.calendarIdentifier ?: @"",
+          @"title" : calendar.title ?: @"",
+          @"account" : calendar.source.title ?: @"",
+          @"color" : rgb_of(calendar.CGColor),
+          @"kind" : kind_of(calendar),
+          @"account_kind" : account_kind_of(calendar.source),
+        }];
+      }
     }
     return copy_json(out);
   }
@@ -144,7 +179,8 @@ static id or_null(NSString *text) {
 
 static NSString *email_of(EKParticipant *participant) {
   NSURL *url = participant.URL;
-  if ([url.scheme caseInsensitiveCompare:@"mailto"] == NSOrderedSame) {
+  // Messaging nil returns 0, which is NSOrderedSame: check for no scheme first.
+  if (url.scheme != nil && [url.scheme caseInsensitiveCompare:@"mailto"] == NSOrderedSame) {
     return url.resourceSpecifier.stringByRemovingPercentEncoding ?: url.resourceSpecifier;
   }
   return nil;
@@ -187,35 +223,69 @@ static NSArray *guests_of(EKEvent *event) {
   return out;
 }
 
+// A whole-day event's end as Google gives it: the midnight after its last
+// day. EventKit gives the last second of that day (23:59:59) instead, so
+// the same event read from both would differ by a second.
+static NSDate *exclusive_end_of(EKEvent *event) {
+  NSDate *end = event.endDate;
+  if (!event.allDay || end == nil) {
+    return end;
+  }
+  NSCalendar *calendar = [NSCalendar currentCalendar];
+  NSDate *day = [calendar startOfDayForDate:end];
+  if ([day isEqualToDate:end]) {
+    return end;
+  }
+  return [calendar dateByAddingUnit:NSCalendarUnitDay value:1 toDate:day options:0] ?: end;
+}
+
+// A free/busy share's block: no title (or the "Busy" the Mac gives one), on a
+// calendar you can't change. Your own untitled event isn't one.
+static BOOL is_busy_only(EKEvent *event) {
+  NSString *title = [event.title stringByTrimmingCharactersInSet:
+                                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  BOOL untitled = title.length == 0 || [title caseInsensitiveCompare:@"Busy"] == NSOrderedSame;
+  return untitled && !event.calendar.allowsContentModifications;
+}
+
 // Every occurrence overlapping [starts_at, ends_at) (unix seconds), in every
-// calendar: [{id, invite_uid, calendar_id, title, starts_at, ends_at, all_day,
-// location, notes, url, participation, guests}]. Run it off the main thread.
+// calendar, cancelled ones left out: [{id, invite_uid, calendar_id, title,
+// starts_at, ends_at, all_day, location, notes, url, participation, guests,
+// busy_only}]. Run it off the main thread.
 char *calenbear_copy_events_json(double starts_at, double ends_at) {
   @autoreleasepool {
     EKEventStore *store = shared_store();
     NSDate *from = [NSDate dateWithTimeIntervalSince1970:starts_at];
     NSDate *to = [NSDate dateWithTimeIntervalSince1970:ends_at];
-    NSPredicate *predicate = [store predicateForEventsWithStartDate:from endDate:to calendars:nil];
     NSMutableArray *out = [NSMutableArray array];
-    for (EKEvent *event in [store eventsMatchingPredicate:predicate]) {
-      NSDate *occurrence = event.occurrenceDate ?: event.startDate;
-      NSString *id = [NSString stringWithFormat:@"%@|%.0f", event.eventIdentifier ?: @"",
-                                                occurrence.timeIntervalSince1970];
-      NSString *link = event.URL.absoluteString;
-      [out addObject:@{
-        @"id" : id,
-        @"invite_uid" : or_null(event.calendarItemExternalIdentifier),
-        @"calendar_id" : event.calendar.calendarIdentifier ?: @"",
-        @"title" : event.title ?: @"",
-        @"starts_at" : @((int64_t)floor(event.startDate.timeIntervalSince1970)),
-        @"ends_at" : @((int64_t)ceil(event.endDate.timeIntervalSince1970)),
-        @"all_day" : @(event.allDay),
-        @"location" : or_null(event.location),
-        @"notes" : or_null(event.notes),
-        @"url" : or_null(link),
-        @"participation" : participation_of(event),
-        @"guests" : guests_of(event),
-      }];
+    @synchronized(store) {
+      NSPredicate *predicate = [store predicateForEventsWithStartDate:from
+                                                              endDate:to
+                                                            calendars:nil];
+      for (EKEvent *event in [store eventsMatchingPredicate:predicate]) {
+        if (event.status == EKEventStatusCanceled) {
+          continue;
+        }
+        NSDate *occurrence = event.occurrenceDate ?: event.startDate;
+        NSString *id = [NSString stringWithFormat:@"%@|%.0f", event.eventIdentifier ?: @"",
+                                                  occurrence.timeIntervalSince1970];
+        NSString *link = event.URL.absoluteString;
+        [out addObject:@{
+          @"id" : id,
+          @"invite_uid" : or_null(event.calendarItemExternalIdentifier),
+          @"calendar_id" : event.calendar.calendarIdentifier ?: @"",
+          @"title" : event.title ?: @"",
+          @"starts_at" : @((int64_t)floor(event.startDate.timeIntervalSince1970)),
+          @"ends_at" : @((int64_t)ceil(exclusive_end_of(event).timeIntervalSince1970)),
+          @"all_day" : (event.allDay ? @YES : @NO),
+          @"location" : or_null(event.location),
+          @"notes" : or_null(event.notes),
+          @"url" : or_null(link),
+          @"participation" : participation_of(event),
+          @"guests" : guests_of(event),
+          @"busy_only" : (is_busy_only(event) ? @YES : @NO),
+        }];
+      }
     }
     return copy_json(out);
   }

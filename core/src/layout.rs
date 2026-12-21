@@ -59,15 +59,16 @@ pub fn layout_day<Tz: TimeZone>(
         .enumerate()
         .filter(|(_, (start, end))| *start < day.ends_at && *end > day.starts_at)
         .map(|(index, (start, end))| {
+            // At its start on the clock, and down to its end on the clock,
+            // or as long as it really lasts if that's longer: across the
+            // hour the clocks go back, the clock shows an hour less than
+            // passed (or even ends before it started). Across the hour
+            // they go forward, the clock's end is right: the grid still
+            // draws the hour that was skipped.
             let start_minute = find_clock_minute(*start, day, zone);
-            let mut end_minute = find_clock_minute(*end, day, zone);
-            // Across the hour the clocks go back, the clock can end before
-            // it started: then it's drawn as long as it lasts.
-            if end_minute <= start_minute {
-                let lasts = (end.min(&day.ends_at) - start.max(&day.starts_at)) / 60;
-                end_minute = start_minute.saturating_add(u32::try_from(lasts).unwrap_or(0));
-            }
-            let end_minute = end_minute
+            let lasts = (end.min(&day.ends_at) - start.max(&day.starts_at)) / 60;
+            let end_minute = find_clock_minute(*end, day, zone)
+                .max(start_minute.saturating_add(u32::try_from(lasts).unwrap_or(0)))
                 .max(start_minute + min_minutes)
                 .min(MINUTES_PER_DAY as u32);
             PlacedEvent {
@@ -351,5 +352,14 @@ mod tests {
             .timestamp();
         let placed = layout_day(&[(starts, starts + 20 * 60)], &day, &zone, 15);
         assert_eq!((placed[0].start_minute, placed[0].end_minute), (170, 190));
+        // From the first 2:10 to the second 2:40: 90 minutes, though the
+        // clock says 30.
+        let starts = zone
+            .with_ymd_and_hms(2026, 4, 5, 2, 10, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let placed = layout_day(&[(starts, starts + 90 * 60)], &day, &zone, 15);
+        assert_eq!((placed[0].start_minute, placed[0].end_minute), (130, 220));
     }
 }

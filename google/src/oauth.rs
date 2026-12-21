@@ -18,9 +18,11 @@ const AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 /// Reading calendars (the list of them), and reading and changing events.
 const SCOPES: &str = "https://www.googleapis.com/auth/calendar.readonly \
                       https://www.googleapis.com/auth/calendar.events";
-/// The most of a request's first line read: Google's answer is far shorter.
-const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
-/// How long one connection gets to send its request line.
+/// The most of a request read (its first line and headers): Google's
+/// answer is far shorter, though a browser's cookies for 127.0.0.1 can add
+/// a few kilobytes.
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// How long one connection gets to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A sign-in waiting for the browser to come back.
@@ -151,7 +153,7 @@ impl PendingSignIn {
         gives_up_at: Instant,
         cancelled: &AtomicBool,
     ) -> Option<Result<(String, TcpStream), String>> {
-        let line = read_request_line(&stream, gives_up_at, cancelled)?;
+        let line = read_request(&stream, gives_up_at, cancelled)?;
         let (status, page, answer) = match judge_request(&line, &self.state) {
             Request::Other => (404, "", None),
             Request::WrongState => (
@@ -186,24 +188,34 @@ fn check_still_wanted(deadline: Instant, cancelled: &AtomicBool) -> Result<(), S
     Ok(())
 }
 
-/// The request's first line ("GET /?code=... HTTP/1.1"), at most
-/// `MAX_REQUEST_LINE_BYTES`, or `None` for a connection that doesn't send
-/// one, readable, by `gives_up_at` (however slowly it trickles in), or once
-/// the sign-in is cancelled.
-fn read_request_line(
+/// The request's first line ("GET /?code=... HTTP/1.1"), once the whole
+/// request (that line and its headers, up to the blank line) is in, so
+/// answering and closing doesn't leave any of it unread (which resets the
+/// connection, and the browser shows an error rather than the answer).
+/// `None` for a connection that doesn't send a whole request of at most
+/// `MAX_REQUEST_BYTES`, readable, by `gives_up_at` (however slowly it
+/// trickles in), or once the sign-in is cancelled.
+fn read_request(
     mut stream: &TcpStream,
     gives_up_at: Instant,
     cancelled: &AtomicBool,
 ) -> Option<String> {
     stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(POLL_EVERY)).ok()?;
-    let mut line = Vec::new();
-    let mut buffer = [0u8; 1024];
-    while !line.contains(&b'\n') && line.len() < MAX_REQUEST_LINE_BYTES {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let head_ends_at = loop {
+        if let Some(at) = find_head_end(&request) {
+            break at;
+        }
+        if request.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
         check_still_wanted(gives_up_at, cancelled).ok()?;
         match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => line.extend_from_slice(&buffer[..read]),
+            // Closed before the request was whole.
+            Ok(0) => return None,
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -213,14 +225,29 @@ fn read_request_line(
                 ) => {}
             Err(_) => return None,
         }
+    };
+    if head_ends_at > MAX_REQUEST_BYTES {
+        return None;
     }
-    let end = line
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(line.len(), |at| at + 1)
-        .min(MAX_REQUEST_LINE_BYTES);
-    line.truncate(end);
-    String::from_utf8(line).ok()
+    let line_ends_at = request.iter().position(|b| *b == b'\n')?;
+    String::from_utf8(request[..line_ends_at].to_vec()).ok()
+}
+
+/// Where a request's head ends: just after the blank line that ends its
+/// headers (CRLF, or bare LF as some clients send).
+fn find_head_end(request: &[u8]) -> Option<usize> {
+    let crlf = request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| at + 4);
+    let lf = request
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|at| at + 2);
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// What a request to the one-off server is.
@@ -336,12 +363,33 @@ mod tests {
                 let _ = stream.read_to_string(&mut answer);
                 answer
             };
-            // Not UTF-8, then a wrong state, then too long a line.
-            send(b"\xff\xfe\r\n");
+            // Sends, then says it's done sending.
+            let send_and_close = |bytes: &[u8]| {
+                let mut stream = TcpStream::connect(address).unwrap();
+                let _ = stream.write_all(bytes);
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut answer = String::new();
+                let _ = stream.read_to_string(&mut answer);
+                answer
+            };
+            // Not UTF-8, then a wrong state, then too long a request, then
+            // one cut off before its headers end: none of them answered
+            // with a code.
+            assert_eq!(send(b"\xff\xfe\r\n\r\n"), "");
             assert!(send(b"GET /?error=1 HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 400"));
-            let long = format!("GET /?x={} HTTP/1.1\r\n", "a".repeat(20_000));
-            send(long.as_bytes());
-            send(format!("GET /?code=good&state={state} HTTP/1.1\r\n\r\n").as_bytes())
+            let long = format!("GET /?x={} HTTP/1.1\r\n\r\n", "a".repeat(100_000));
+            assert_eq!(send(long.as_bytes()), "");
+            let cut = format!("GET /?code=cut&state={state} HTTP/1.1\r\nHost: x\r\n");
+            assert_eq!(send_and_close(cut.as_bytes()), "");
+            // The browser's real request, headers and all.
+            send(
+                format!(
+                    "GET /?code=good&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                     Cookie: {}\r\n\r\n",
+                    "c".repeat(10_000)
+                )
+                .as_bytes(),
+            )
         });
         let (code, mut browser) = pending
             .wait_for_code(Duration::from_secs(20), &cancelled)

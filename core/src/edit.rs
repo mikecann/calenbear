@@ -168,11 +168,23 @@ pub enum DateProblem {
 /// ("17/12", "12/17/2026"). Without a year, `year`.
 pub fn parse_date(text: &str, year: i32) -> Result<NaiveDate, DateProblem> {
     let cleaned: String = text.trim().replace(',', " ");
-    let words: Vec<&str> = cleaned
+    let mut words: Vec<String> = cleaned
         .split_whitespace()
         // A weekday in front says nothing the date doesn't.
         .skip_while(|w| w.len() >= 3 && is_weekday(w))
+        .map(str::to_string)
         .collect();
+    // "17 Dec 26" is 2026, as "17/12/26" is: chrono's %Y would take it as
+    // year 26. Three digits, or five, is no year at all.
+    if let [_, _, typed_year] = words.as_mut_slice() {
+        if typed_year.chars().all(|c| c.is_ascii_digit()) {
+            match typed_year.len() {
+                1 | 2 => *typed_year = format!("20{typed_year:0>2}"),
+                4 => {}
+                _ => return Err(DateProblem::NotADate),
+            }
+        }
+    }
     let text = words.join(" ");
     // ISO only with the whole year: chrono's %Y takes "03-04-26" as year 3.
     let has_full_year = text.split('-').next().is_some_and(|year| year.len() == 4);
@@ -327,6 +339,16 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 12, 17)
         );
         assert_eq!(parse_date("31/2", 2026), Err(DateProblem::NotADate));
+        // A month by name with a short year is this century, not year 26.
+        assert_eq!(
+            parse_date("17 Dec 26", 2026).ok(),
+            NaiveDate::from_ymd_opt(2026, 12, 17)
+        );
+        assert_eq!(
+            parse_date("Dec 17 26", 2026).ok(),
+            NaiveDate::from_ymd_opt(2026, 12, 17)
+        );
+        assert_eq!(parse_date("17 Dec 226", 2026), Err(DateProblem::NotADate));
         assert_eq!(
             parse_date("5/5", 2026).ok(),
             NaiveDate::from_ymd_opt(2026, 5, 5)

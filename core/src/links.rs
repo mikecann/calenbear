@@ -149,7 +149,7 @@ fn is_meeting_link(url: &str) -> bool {
         .unwrap_or_default();
     match service {
         CallService::Zoom => matches!(segments.as_slice(), [kind, _, ..]
-            if ["j", "s", "w", "my", "wc", "webinar", "meeting"].contains(kind)),
+            if ["j", "s", "w", "my", "wc", "webinar", "meeting", "ev"].contains(kind)),
         CallService::GoogleMeet => match segments.as_slice() {
             [code] => is_meet_code(code),
             ["lookup", _] => true,
@@ -185,6 +185,11 @@ fn is_on_domain(host: &str, domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zoom_events_link_is_a_meeting_too() {
+        assert!(is_meeting_link("https://events.zoom.us/ev/abc123"));
+    }
 
     #[test]
     fn call_links_are_known_by_their_host() {

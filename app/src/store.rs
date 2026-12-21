@@ -395,7 +395,7 @@ impl CalendarStore {
             .into_iter()
             .filter_map(|month| self.months.get(&month))
             .flat_map(MonthLoad::list_events)
-            .filter(|e| e.starts_at < ends_at && e.ends_at > starts_at)
+            .filter(|e| is_between(e, starts_at, ends_at))
             .filter(|e| !hidden.contains(&e.calendar_id))
             // An event over a month's end is in both months' reads.
             .filter(|e| seen.insert(e.id.as_str()))
@@ -870,8 +870,8 @@ impl CalendarStore {
         let Some(copy) = self.find_copy(copy_id) else {
             return HashSet::new();
         };
-        let copies = self.list_copies_between(copy.starts_at, copy.ends_at.max(copy.starts_at + 1));
-        merge_duplicate_invites(copies)
+        let (starts_at, ends_at) = find_merge_span(&copy);
+        merge_duplicate_invites(self.list_copies_between(starts_at, ends_at))
             .into_iter()
             .find(|merged| merged.copy_ids.iter().any(|id| id == copy_id))
             .map(|merged| {
@@ -936,6 +936,18 @@ impl CalendarStore {
         });
         self.picked = same.map(|index| merged[index].clone());
     }
+}
+
+/// Whether `event` overlaps `[starts_at, ends_at)`.
+fn is_between(event: &CalendarEvent, starts_at: i64, ends_at: i64) -> bool {
+    event.starts_at < ends_at && event.ends_at > starts_at
+}
+
+/// The span to read for every copy `copy` could be merged with. They all
+/// start when it does, so the span takes in the second before: a copy of
+/// no length there doesn't overlap anything starting at it.
+fn find_merge_span(copy: &CalendarEvent) -> (i64, i64) {
+    (copy.starts_at - 1, copy.ends_at.max(copy.starts_at + 1))
 }
 
 /// On another copy of an edited meeting: the place and notes the edit
@@ -1011,8 +1023,45 @@ fn find_month_bounds(month: MonthKey) -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     // Not a glob: gpui_kit has a `test` of its own.
-    use super::{clear_cleared_details, list_copies_needing, Participation};
+    use super::{
+        clear_cleared_details, find_merge_span, is_between, list_copies_needing, Participation,
+    };
     use calenbear_core::{CalendarEvent, EventDraft};
+
+    #[test]
+    fn every_copy_starting_with_an_edited_one_is_looked_at() {
+        let copy = |id: &str, starts_at: i64, ends_at: i64| CalendarEvent {
+            id: id.into(),
+            invite_uid: Some("uid".into()),
+            calendar_id: id.into(),
+            title: "Review".into(),
+            starts_at,
+            ends_at,
+            all_day: false,
+            location: None,
+            notes: None,
+            url: None,
+            participation: Participation::Accepted,
+            guests: Vec::new(),
+            editable: false,
+            busy_only: false,
+            answerable: false,
+            organised_by_you: false,
+            from_google: false,
+        };
+        // A copy of no length, and a longer copy at the same start, from
+        // either of them.
+        for edited in [copy("edited", 100, 100), copy("edited", 100, 200)] {
+            let (starts_at, ends_at) = find_merge_span(&edited);
+            for other in [
+                copy("empty", 100, 100),
+                copy("long", 100, 400),
+                edited.clone(),
+            ] {
+                assert!(is_between(&other, starts_at, ends_at), "{}", other.id);
+            }
+        }
+    }
 
     #[test]
     fn a_cleared_place_is_cleared_on_the_other_copies_too() {

@@ -13,10 +13,12 @@ use crate::model::{CalendarEvent, MergedEvent, Participation};
 /// are different invites, however alike, and one answer mustn't go to
 /// both). A free/busy shadow (`CalendarEvent::busy_only`) that starts and
 /// ends with a real event is that event seen through a free/busy-only
-/// share, and folds into it, but it never links two real copies: it says
-/// nothing about which meeting it is. It's never what's edited or answered,
-/// and doesn't change where you stand. Copies in the same calendar are
-/// never folded: those are two real events.
+/// share, and folds into it unless both UIDs are known and differ, but it
+/// never links two real copies: its times say nothing about which meeting
+/// it is. It's never what's edited or answered, and doesn't change where
+/// you stand. The copy shown takes any place, notes or link it lacks from
+/// the others. Copies in the same calendar are never folded: those are two
+/// real events.
 ///
 /// The result is in start order.
 pub fn merge_duplicate_invites(mut events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
@@ -57,11 +59,8 @@ pub fn list_visible_events(events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
 /// group's real copies (or, when it has none yet, its shadows), so a
 /// shadow can't bridge two meetings that happen to share its times.
 fn can_join(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
-    let is_other_invite = |copy: &CalendarEvent| {
-        !copy.busy_only
-            && !event.busy_only
-            && matches!((&copy.invite_uid, &event.invite_uid), (Some(a), Some(b)) if a != b)
-    };
+    // Shadows too: a "Busy" with its own UID is some other event.
+    let is_other_invite = |copy: &CalendarEvent| matches!((&copy.invite_uid, &event.invite_uid), (Some(a), Some(b)) if a != b);
     if group
         .iter()
         .any(|copy| copy.calendar_id == event.calendar_id || is_other_invite(copy))
@@ -107,6 +106,7 @@ fn merge_group(mut copies: Vec<CalendarEvent>) -> Option<MergedEvent> {
     for other in &copies[1..] {
         share_guest_list(&mut shown, other);
     }
+    fill_missing_details(&mut shown, &copies[1..]);
     // A shadow is shown at most, never changed or answered.
     let real = || copies.iter().filter(|copy| !copy.busy_only);
     // Your own organiser's copy first, then any other copy that's yours.
@@ -173,20 +173,41 @@ fn share_guest_list(shown: &mut CalendarEvent, other: &CalendarEvent) {
     }
 }
 
+/// The shown copy's empty place, notes and link, each from the best other
+/// copy that has it: Google's copy of an invite can be bare where the
+/// Mac's Exchange or iCloud copy of it isn't. What it has stays.
+fn fill_missing_details(shown: &mut CalendarEvent, others: &[CalendarEvent]) {
+    let mut others: Vec<&CalendarEvent> = others.iter().collect();
+    others.sort_by_key(|copy| std::cmp::Reverse(rank_copy(copy)));
+    let is_empty = |field: &Option<String>| field.as_deref().is_none_or(|t| t.trim().is_empty());
+    for other in others {
+        for (mine, theirs) in [
+            (&mut shown.location, &other.location),
+            (&mut shown.notes, &other.notes),
+            (&mut shown.url, &other.url),
+        ] {
+            if is_empty(mine) && !is_empty(theirs) {
+                mine.clone_from(theirs);
+            }
+        }
+    }
+}
+
 /// A real event beats a free/busy shadow; then an answered copy beats a
 /// declined one; then a copy read from Google beats the Mac store's copy of
 /// it, which can lag behind (an edit just saved shows at once); then more
 /// detail (place, notes, link) wins. Ties keep the first copy.
 fn is_better_copy(candidate: &CalendarEvent, current: &CalendarEvent) -> bool {
-    let rank = |event: &CalendarEvent| {
-        (
-            !event.busy_only,
-            event.participation != Participation::Declined,
-            event.from_google,
-            event.detail_score(),
-        )
-    };
-    rank(candidate) > rank(current)
+    rank_copy(candidate) > rank_copy(current)
+}
+
+fn rank_copy(event: &CalendarEvent) -> (bool, bool, bool, usize) {
+    (
+        !event.busy_only,
+        event.participation != Participation::Declined,
+        event.from_google,
+        event.detail_score(),
+    )
 }
 
 fn normalize_title(title: &str) -> String {
@@ -289,7 +310,7 @@ mod tests {
 
     #[test]
     fn folds_a_busy_block_into_the_real_event() {
-        let busy = with_uid(shadow("b", "convex-free-busy", 100, 200), "uid-busy");
+        let busy = shadow("b", "convex-free-busy", 100, 200);
         let real = with_uid(event("r", "gmail", "Interview - Riley", 100, 200), "uid-r");
         let merged = merge_duplicate_invites(vec![busy, real]);
         assert_eq!(merged.len(), 1);
@@ -447,6 +468,40 @@ mod tests {
         google.from_google = true;
         let merged = merge_duplicate_invites(vec![mac, google]);
         assert_eq!(merged[0].shown.id, "g");
+    }
+
+    #[test]
+    fn a_busy_block_with_its_own_uid_is_another_event() {
+        // A real "Busy" on a read-only Mac calendar, at a meeting's times.
+        let busy = with_uid(shadow("b", "a-mac-read-only", 100, 200), "uid-busy");
+        let meeting = with_uid(event("m", "gmail", "Review", 100, 200), "uid-m");
+        assert_eq!(merge_duplicate_invites(vec![busy, meeting]).len(), 2);
+        // Its UID matching the meeting's, it's the meeting's shadow.
+        let busy = with_uid(shadow("b", "a-mac-read-only", 100, 200), "uid-m");
+        let meeting = with_uid(event("m", "gmail", "Review", 100, 200), "uid-m");
+        assert_eq!(merge_duplicate_invites(vec![busy, meeting]).len(), 1);
+    }
+
+    #[test]
+    fn the_shown_copy_takes_what_it_lacks_from_the_others() {
+        let mut google = with_uid(event("g", "google", "Review", 100, 200), "uid-r");
+        google.from_google = true;
+        google.notes = Some("Agenda".into());
+        google.location = Some("  ".into());
+        let mut exchange = with_uid(event("x", "0-exchange", "Review", 100, 200), "uid-r");
+        exchange.location = Some("Room 1".into());
+        exchange.notes = Some("Old agenda".into());
+        exchange.url = Some("https://zoom.example/1".into());
+        let mut icloud = with_uid(event("i", "1-icloud", "Review", 100, 200), "uid-r");
+        icloud.location = Some("Room 2".into());
+        // The Exchange copy has more, so it's the better one to fill from.
+        icloud.url = None;
+        let merged = merge_duplicate_invites(vec![exchange, icloud, google]);
+        let shown = &merged[0].shown;
+        assert_eq!(shown.id, "g");
+        assert_eq!(shown.notes.as_deref(), Some("Agenda"), "what it has stays");
+        assert_eq!(shown.location.as_deref(), Some("Room 1"));
+        assert_eq!(shown.url.as_deref(), Some("https://zoom.example/1"));
     }
 
     #[test]

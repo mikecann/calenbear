@@ -147,31 +147,40 @@ pub fn find_event_link<'a>(
         })
 }
 
+/// The link's host as a URL parser reads it (so `https://evil.example?zoom.us`
+/// is evil.example), without "www.". The text itself if it isn't a URL.
 pub fn find_link_host(url: &str) -> String {
-    url.split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or(url)
-        .trim_start_matches("www.")
-        .to_string()
+    match url::Url::parse(url.trim()) {
+        Ok(parsed) => parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches("www.")
+            .to_string(),
+        Err(_) => url.to_string(),
+    }
+}
+
+/// Whether `host` is `domain` or one of its subdomains.
+fn is_on_domain(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain) || host.to_ascii_lowercase().ends_with(&format!(".{domain}"))
 }
 
 /// Whether a link is a video call, for the Join button in Upcoming.
 pub fn is_call_link(url: &str) -> bool {
     let host = find_link_host(url);
-    host.ends_with("zoom.us")
-        || host == "meet.google.com"
-        || host.ends_with("teams.microsoft.com")
-        || host.ends_with("whereby.com")
+    is_on_domain(&host, "zoom.us")
+        || host.eq_ignore_ascii_case("meet.google.com")
+        || is_on_domain(&host, "teams.microsoft.com")
+        || is_on_domain(&host, "whereby.com")
 }
 
 pub fn name_link(url: &str) -> String {
     let host = find_link_host(url);
-    if host.ends_with("zoom.us") {
+    if is_on_domain(&host, "zoom.us") {
         "Join Zoom meeting".into()
-    } else if host == "meet.google.com" {
+    } else if host.eq_ignore_ascii_case("meet.google.com") {
         "Join Google Meet".into()
-    } else if host.ends_with("teams.microsoft.com") {
+    } else if is_on_domain(&host, "teams.microsoft.com") {
         "Join Teams meeting".into()
     } else {
         format!("Open {host}")
@@ -258,6 +267,25 @@ mod tests {
         assert_eq!(name_link("https://meet.google.com/abc"), "Join Google Meet");
         assert_eq!(name_link("https://www.example.com/x"), "Open example.com");
         assert!(is_call_link("https://meet.google.com/abc"));
+        assert!(is_call_link("https://us02web.zoom.us/j/1?pwd=x"));
         assert!(!is_call_link("https://example.com/"));
+    }
+
+    #[test]
+    fn a_call_host_hidden_in_the_rest_of_a_link_is_not_a_call() {
+        for link in [
+            "https://evil.example?zoom.us",
+            "https://evil.example#meet.google.com",
+            "https://evil.example/zoom.us",
+            "https://zoom.us@evil.example/j/1",
+            "https://notzoom.us/j/1",
+        ] {
+            assert!(!is_call_link(link), "{link}");
+            assert_ne!(name_link(link), "Join Zoom meeting", "{link}");
+        }
+        assert_eq!(
+            name_link("https://evil.example?zoom.us"),
+            "Open evil.example"
+        );
     }
 }

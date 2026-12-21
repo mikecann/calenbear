@@ -1,4 +1,4 @@
-use chrono::{TimeZone, Timelike};
+use chrono::{LocalResult, TimeZone, Timelike};
 
 use crate::week::DaySpan;
 
@@ -59,16 +59,27 @@ pub fn layout_day<Tz: TimeZone>(
         .enumerate()
         .filter(|(_, (start, end))| *start < day.ends_at && *end > day.starts_at)
         .map(|(index, (start, end))| {
-            // At its start on the clock, and down to its end on the clock,
-            // or as long as it really lasts if that's longer: across the
-            // hour the clocks go back, the clock shows an hour less than
-            // passed (or even ends before it started). Across the hour
-            // they go forward, the clock's end is right: the grid still
-            // draws the hour that was skipped.
+            // From its start on the clock to its end on the clock, as the
+            // grid's hour lines go (across the hour the clocks go forward,
+            // the grid still draws the hour that was skipped). Except an
+            // end in the second pass of the hour the clocks go back: the
+            // grid draws that hour once, so the event runs as long as it
+            // lasts, but no further than where the repeat ends.
             let start_minute = find_clock_minute(*start, day, zone);
-            let lasts = (end.min(&day.ends_at) - start.max(&day.starts_at)) / 60;
-            let end_minute = find_clock_minute(*end, day, zone)
-                .max(start_minute.saturating_add(u32::try_from(lasts).unwrap_or(0)))
+            let clock_end = find_clock_minute(*end, day, zone);
+            let repeat_ends_at = (*end < day.ends_at)
+                .then(|| find_repeat_end_minute(*end, zone))
+                .flatten();
+            let end_minute = match repeat_ends_at {
+                Some(repeat_end) => {
+                    let lasts = (end - start.max(&day.starts_at)) / 60;
+                    clock_end
+                        .max(start_minute.saturating_add(u32::try_from(lasts).unwrap_or(0)))
+                        .min(repeat_end)
+                }
+                None => clock_end,
+            };
+            let end_minute = end_minute
                 .max(start_minute + min_minutes)
                 .min(MINUTES_PER_DAY as u32);
             PlacedEvent {
@@ -167,6 +178,36 @@ fn find_clock_minute<Tz: TimeZone>(at: i64, day: &DaySpan, zone: &Tz) -> u32 {
     zone.timestamp_opt(at, 0)
         .earliest()
         .map_or(0, |time| time.hour() * 60 + time.minute())
+}
+
+/// When `at` falls in the second pass of an hour the clocks went back
+/// over, the minute on the clock where that repeat ends (the clock reads
+/// on past it only once). `None` for any other time.
+fn find_repeat_end_minute<Tz: TimeZone>(at: i64, zone: &Tz) -> Option<u32> {
+    let local = zone.timestamp_opt(at, 0).single()?.naive_local();
+    let LocalResult::Ambiguous(a, b) = zone.from_local_datetime(&local) else {
+        return None;
+    };
+    let (first, second) = (
+        a.timestamp().min(b.timestamp()),
+        a.timestamp().max(b.timestamp()),
+    );
+    if at != second {
+        return None;
+    }
+    let repeat_minutes = (second - first) / 60;
+    let minute = |time: chrono::NaiveDateTime| {
+        if time.date() == local.date() {
+            time.hour() * 60 + time.minute()
+        } else {
+            MINUTES_PER_DAY as u32
+        }
+    };
+    let on_the_minute = local.with_second(0)?;
+    (1..=repeat_minutes)
+        .map(|step| on_the_minute + chrono::Duration::minutes(step))
+        .find(|time| !matches!(zone.from_local_datetime(time), LocalResult::Ambiguous(..)))
+        .map(minute)
 }
 
 #[cfg(test)]
@@ -344,22 +385,56 @@ mod tests {
     fn a_meeting_across_the_repeated_hour_is_drawn_as_long_as_it_lasts() {
         let day = sydney_day(4, 5);
         let zone = chrono_tz::Australia::Sydney;
-        // From the first 2:50 to the second 2:10: 20 minutes.
-        let starts = zone
-            .with_ymd_and_hms(2026, 4, 5, 2, 50, 0)
+        // Sydney repeats 2 to 3 am. From the first 2:10 to the second
+        // 2:40: 90 minutes, though the clock says 30; it can't run past
+        // the 3:00 line, where the repeat ends.
+        let starts = sydney_at(4, 5, 2, 10);
+        let placed = layout_day(&[(starts, starts + 90 * 60)], &day, &zone, 0);
+        assert_eq!((placed[0].start_minute, placed[0].end_minute), (130, 180));
+        // From the first 2:50 to the second 2:10, which the clock says is
+        // before it started.
+        let starts = sydney_at(4, 5, 2, 50);
+        let placed = layout_day(&[(starts, starts + 20 * 60)], &day, &zone, 0);
+        assert_eq!((placed[0].start_minute, placed[0].end_minute), (170, 180));
+    }
+
+    #[test]
+    fn a_meeting_ending_after_the_repeated_hour_ends_at_its_clock_time() {
+        let day = sydney_day(4, 5);
+        let zone = chrono_tz::Australia::Sydney;
+        // 1 am (+11) to 4 am (+10): four hours, drawn 1:00 to 4:00.
+        let spans = [(sydney_at(4, 5, 1, 0), sydney_at(4, 5, 4, 0))];
+        let placed = layout_day(&spans, &day, &zone, 15);
+        assert_eq!((placed[0].start_minute, placed[0].end_minute), (60, 240));
+    }
+
+    #[test]
+    fn a_meeting_into_the_repeated_hour_doesnt_cover_the_next_one() {
+        // New York repeats 1 to 2 am on 1 Nov 2026.
+        let zone = chrono_tz::America::New_York;
+        let date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let day = crate::week::list_days(date, 1, &zone)[0];
+        let first_one_ten = zone
+            .with_ymd_and_hms(2026, 11, 1, 1, 10, 0)
             .earliest()
             .unwrap()
             .timestamp();
-        let placed = layout_day(&[(starts, starts + 20 * 60)], &day, &zone, 15);
-        assert_eq!((placed[0].start_minute, placed[0].end_minute), (170, 190));
-        // From the first 2:10 to the second 2:40: 90 minutes, though the
-        // clock says 30.
-        let starts = zone
-            .with_ymd_and_hms(2026, 4, 5, 2, 10, 0)
-            .earliest()
+        let two_ten = zone
+            .with_ymd_and_hms(2026, 11, 1, 2, 10, 0)
+            .single()
             .unwrap()
             .timestamp();
-        let placed = layout_day(&[(starts, starts + 90 * 60)], &day, &zone, 15);
-        assert_eq!((placed[0].start_minute, placed[0].end_minute), (130, 220));
+        // First 1:10 to second 1:40, then a meeting at 2:10.
+        let spans = [
+            (first_one_ten, first_one_ten + 90 * 60),
+            (two_ten, two_ten + 30 * 60),
+        ];
+        let placed = layout_day(&spans, &day, &zone, 15);
+        let early = find(&placed, 0);
+        assert_eq!((early.start_minute, early.end_minute), (70, 120));
+        let later = find(&placed, 1);
+        assert_eq!((later.start_minute, later.end_minute), (130, 160));
+        // Neither overlaps the other: both full width, side by side in time.
+        assert!(placed.iter().all(|p| p.left == 0. && p.width == 1.));
     }
 }

@@ -167,6 +167,16 @@ pub enum DateProblem {
 /// "Dec 17", "2026-12-17", or numbers that can only be read one way
 /// ("17/12", "12/17/2026"). Without a year, `year`.
 pub fn parse_date(text: &str, year: i32) -> Result<NaiveDate, DateProblem> {
+    let date = parse_any_date(text, year)?;
+    // chrono's %Y takes any digits as a year ("17 Dec26" is year 26): no
+    // one means a date before the year 1000.
+    if date.year() < 1000 {
+        return Err(DateProblem::NotADate);
+    }
+    Ok(date)
+}
+
+fn parse_any_date(text: &str, year: i32) -> Result<NaiveDate, DateProblem> {
     let cleaned: String = text.trim().replace(',', " ");
     let mut words: Vec<String> = cleaned
         .split_whitespace()
@@ -349,6 +359,9 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 12, 17)
         );
         assert_eq!(parse_date("17 Dec 226", 2026), Err(DateProblem::NotADate));
+        for text in ["17 Dec26", "Dec 17 0026", "17/12/226", "0026-12-17"] {
+            assert_eq!(parse_date(text, 2026), Err(DateProblem::NotADate), "{text}");
+        }
         assert_eq!(
             parse_date("5/5", 2026).ok(),
             NaiveDate::from_ymd_opt(2026, 5, 5)

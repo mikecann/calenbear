@@ -5,6 +5,9 @@ My work and personal calendars in one Mac app, with an invite sent to both my ad
 macOS 14 or later
 
 <!-- media: hero -->
+<a href="docs/media/calenbear.mp4"><img src="docs/media/calenbear.gif" alt="Calenbear's bear sighs through it: two calendars merge into one week, a double invite shows once, a declined meeting goes, Going gets clicked, and the panels get dragged around" width="720"></a>
+
+<sub>35 s. Click for the video with sound.</sub>
 <!-- /media: hero -->
 
 ## What it is

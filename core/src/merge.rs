@@ -57,7 +57,9 @@ pub fn list_visible_events(events: Vec<CalendarEvent>) -> Vec<MergedEvent> {
 /// Whether `event` is another copy of the occurrence `group` holds. A
 /// shadow joins a group it lines up with; a real copy only matches the
 /// group's real copies (or, when it has none yet, its shadows), so a
-/// shadow can't bridge two meetings that happen to share its times.
+/// shadow can't bridge two meetings that happen to share its times. A
+/// shadow with a UID only ever matches copies with that UID: lining up
+/// says nothing about a copy with none.
 fn can_join(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
     // Shadows too: a "Busy" with its own UID is some other event.
     let is_other_invite = |copy: &CalendarEvent| matches!((&copy.invite_uid, &event.invite_uid), (Some(a), Some(b)) if a != b);
@@ -71,6 +73,11 @@ fn can_join(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
     group
         .iter()
         .filter(|copy| event.busy_only || !has_real || !copy.busy_only)
+        .filter(|copy| {
+            let is_named_shadow = |c: &CalendarEvent| c.busy_only && c.invite_uid.is_some();
+            !(is_named_shadow(copy) || is_named_shadow(event))
+                || copy.invite_uid == event.invite_uid
+        })
         .any(|copy| is_same_occurrence(copy, event))
 }
 
@@ -175,16 +182,25 @@ fn share_guest_list(shown: &mut CalendarEvent, other: &CalendarEvent) {
 
 /// The shown copy's empty place, notes and link, each from the best other
 /// copy that has it: Google's copy of an invite can be bare where the
-/// Mac's Exchange or iCloud copy of it isn't. What it has stays.
+/// Mac's Exchange or iCloud copy of it isn't. What it has stays. A link
+/// is only borrowed when the shown copy has no web address of its own in
+/// its place or notes either: the link opened ahead of those, and a
+/// borrowed agenda page mustn't take the place of its call link.
 fn fill_missing_details(shown: &mut CalendarEvent, others: &[CalendarEvent]) {
     let mut others: Vec<&CalendarEvent> = others.iter().collect();
     others.sort_by_key(|copy| std::cmp::Reverse(rank_copy(copy)));
     let is_empty = |field: &Option<String>| field.as_deref().is_none_or(|t| t.trim().is_empty());
+    let has_own_link = [&shown.location, &shown.notes]
+        .into_iter()
+        .flatten()
+        .any(|text| text.contains("http://") || text.contains("https://"));
     for other in others {
+        if is_empty(&shown.url) && !is_empty(&other.url) && !has_own_link {
+            shown.url.clone_from(&other.url);
+        }
         for (mine, theirs) in [
             (&mut shown.location, &other.location),
             (&mut shown.notes, &other.notes),
-            (&mut shown.url, &other.url),
         ] {
             if is_empty(mine) && !is_empty(theirs) {
                 mine.clone_from(theirs);
@@ -502,6 +518,42 @@ mod tests {
         assert_eq!(shown.notes.as_deref(), Some("Agenda"), "what it has stays");
         assert_eq!(shown.location.as_deref(), Some("Room 1"));
         assert_eq!(shown.url.as_deref(), Some("https://zoom.example/1"));
+    }
+
+    #[test]
+    fn a_busy_block_with_a_uid_doesnt_hold_a_copy_without_one() {
+        // Either way round, the two "Review" copies end up together and
+        // the busy block with its own UID on its own.
+        for (shadow_calendar, mac_calendar) in [("a-ro", "b-mac"), ("b-ro", "a-mac")] {
+            let busy = with_uid(shadow("b", shadow_calendar, 100, 200), "uid-busy");
+            let mac = event("m", mac_calendar, "Review", 100, 200);
+            let google = with_uid(event("g", "c-google", "Review", 100, 200), "uid-review");
+            let merged = merge_duplicate_invites(vec![busy, mac, google]);
+            assert_eq!(merged.len(), 2, "{shadow_calendar}");
+            let review = merged.iter().find(|m| m.shown.title == "Review").unwrap();
+            let mut ids = review.copy_ids.clone();
+            ids.sort();
+            assert_eq!(ids, vec!["g", "m"], "{shadow_calendar}");
+        }
+    }
+
+    #[test]
+    fn a_borrowed_link_never_displaces_a_call_link_in_the_notes() {
+        let mut google = with_uid(event("g", "google", "Sync", 100, 200), "uid-s");
+        google.from_google = true;
+        google.notes = Some("Join: https://meet.google.com/abc-defg-hij".into());
+        let mut exchange = with_uid(event("x", "0-exchange", "Sync", 100, 200), "uid-s");
+        exchange.url = Some("https://example.com/agenda".into());
+        let merged = merge_duplicate_invites(vec![exchange.clone(), google.clone()]);
+        assert_eq!(merged[0].shown.id, "g");
+        assert_eq!(merged[0].shown.url, None);
+        // With no link of its own, it borrows one.
+        google.notes = Some("Bring numbers".into());
+        let merged = merge_duplicate_invites(vec![exchange, google]);
+        assert_eq!(
+            merged[0].shown.url.as_deref(),
+            Some("https://example.com/agenda")
+        );
     }
 
     #[test]

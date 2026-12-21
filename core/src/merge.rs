@@ -87,8 +87,9 @@ fn can_hold(group: &[CalendarEvent], event: &CalendarEvent) -> bool {
 /// with a UID goes with the copies with its UID: a real one's group, else
 /// other shadows'. One without goes with a real copy that starts and ends
 /// with it, else with other shadows at its times. Of several groups that
-/// could take it, the one whose first copy id is smallest, so the order
-/// calendars sort in can't decide it.
+/// could take it, the one whose smallest real copy id is smallest (for a
+/// group of shadows, smallest copy id), so the order calendars sort in
+/// can't decide it.
 fn find_shadow_group(groups: &[Vec<CalendarEvent>], shadow: &CalendarEvent) -> Option<usize> {
     let is_match = |copy: &CalendarEvent| match &shadow.invite_uid {
         Some(uid) => {
@@ -105,7 +106,15 @@ fn find_shadow_group(groups: &[Vec<CalendarEvent>], shadow: &CalendarEvent) -> O
             .filter(|(_, group)| group.iter().any(|copy| !copy.busy_only) == real)
             .filter(|(_, group)| can_hold(group, shadow))
             .filter(|(_, group)| group.iter().filter(|c| c.busy_only != real).any(is_match))
-            .min_by_key(|(_, group)| group.iter().map(|copy| copy.id.as_str()).min())
+            // By its own copies, not shadows that joined it: an earlier
+            // shadow mustn't steer a later one.
+            .min_by_key(|(_, group)| {
+                group
+                    .iter()
+                    .filter(|c| c.busy_only != real)
+                    .map(|copy| copy.id.as_str())
+                    .min()
+            })
             .map(|(index, _)| index)
     };
     find_best(true).or_else(|| find_best(false))
@@ -718,6 +727,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_shadow_that_joined_a_meeting_doesnt_steer_the_next_one_there() {
+        // One with a UID joins the second meeting; the next, without one,
+        // still goes by the meetings' own copies.
+        for [one, two, m, n] in list_calendar_orders(["one", "two", "m", "n"]) {
+            let merged = merge_duplicate_invites(vec![
+                with_uid(event("r1", &one, "Lunch", 100, 200), "uid-1"),
+                with_uid(event("r2", &two, "Review", 100, 200), "uid-2"),
+                with_uid(shadow("a", &m, 100, 200), "uid-2"),
+                shadow("s", &n, 100, 200),
+            ]);
+            assert_eq!(
+                list_groups(&merged),
+                vec![vec!["a", "r2"], vec!["r1", "s"]],
+                "{one} {two} {m} {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shadow_turned_away_from_one_meeting_doesnt_steer_the_next() {
+        // The first meeting already has m's shadow (by UID), so m's other
+        // shadow goes to the second; n's still goes to the first.
+        for [one, two, m, n] in list_calendar_orders(["one", "two", "m", "n"]) {
+            let merged = merge_duplicate_invites(vec![
+                with_uid(event("r1", &one, "Lunch", 100, 200), "uid-1"),
+                with_uid(event("r2", &two, "Review", 100, 200), "uid-2"),
+                with_uid(shadow("x", &m, 100, 200), "uid-1"),
+                shadow("b", &m, 100, 200),
+                shadow("s", &n, 100, 200),
+            ]);
+            assert_eq!(
+                list_groups(&merged),
+                vec![vec!["b", "r2"], vec!["r1", "s", "x"]],
+                "{one} {two} {m} {n}"
+            );
+        }
+    }
+
     const MEET: &str = "https://meet.google.com/abc-defg-hij";
 
     #[test]
@@ -781,7 +829,17 @@ mod tests {
         google.notes = Some("Install Zoom: https://zoom.us/download".into());
         let mut exchange = with_uid(event("x", "0-exchange", "Sync", 100, 200), "uid-s");
         exchange.url = Some("https://zoom.us/j/123456789".into());
-        let merged = merge_duplicate_invites(vec![exchange, google]);
+        let merged = merge_duplicate_invites(vec![exchange.clone(), google.clone()]);
+        assert_eq!(
+            find_shown_link(&merged[0].shown).as_deref(),
+            Some("https://zoom.us/j/123456789")
+        );
+        // The download page in notes it borrows, the meeting from another.
+        google.notes = None;
+        let mut icloud = with_uid(event("i", "1-icloud", "Sync", 100, 200), "uid-s");
+        icloud.notes = Some("Install Zoom: https://zoom.us/download".into());
+        let merged = merge_duplicate_invites(vec![exchange, icloud, google]);
+        assert_eq!(merged[0].shown.id, "g");
         assert_eq!(
             find_shown_link(&merged[0].shown).as_deref(),
             Some("https://zoom.us/j/123456789")

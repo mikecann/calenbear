@@ -102,6 +102,22 @@ const INTERVIEW_GUESTS: &[DemoGuest] = &[
     ),
 ];
 
+const LUNCH_GUESTS: &[DemoGuest] = &[
+    ("", PERSONAL, GuestAnswer::Accepted, true),
+    (
+        "Sam Rivera",
+        "sam.rivera@mail.example",
+        GuestAnswer::Accepted,
+        false,
+    ),
+    (
+        "Casey Nguyen",
+        "casey@work.example",
+        GuestAnswer::Pending,
+        false,
+    ),
+];
+
 const PLANNING_GUESTS: &[DemoGuest] = &[
     (
         "Jordan Lee",
@@ -303,10 +319,14 @@ fn list_week() -> Vec<DemoEvent> {
         timed(3, (13, 30), 60, "me", "Exercise"),
         timed(4, (9, 0), 30, "work", "Team sync"),
         timed(4, (11, 0), 120, "work", "Release prep"),
-        with_notes(
-            timed(4, (12, 0), 60, "me", "Lunch with Sam"),
-            Some("Busselton Jetty Cafe"),
-            "Their shout this time",
+        // Your own, with guests: moving it asks before emailing them.
+        with_guests(
+            with_notes(
+                timed(4, (12, 0), 60, "me", "Lunch with Sam"),
+                Some("Busselton Jetty Cafe"),
+                "Their shout this time",
+            ),
+            LUNCH_GUESTS,
         ),
         timed(5, (9, 0), 180, "south-west", "Markets by the Bay"),
         timed(5, (18, 0), 180, "south-west", "Outdoor cinema"),
@@ -386,6 +406,7 @@ fn place_week(
                 answerable: e.participation != Participation::NotInvited && !sent_by_you,
                 organised_by_you: e.participation == Participation::NotInvited || sent_by_you,
                 from_google: false,
+                repeats: false,
             })
         })
 }
@@ -460,5 +481,6 @@ fn all_day(
         answerable: false,
         organised_by_you: false,
         from_google: false,
+        repeats: false,
     })
 }

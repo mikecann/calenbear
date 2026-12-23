@@ -19,6 +19,12 @@ pub struct Settings {
     /// Google accounts signed in (their sign-ins are in the keychain).
     #[serde(default)]
     pub google_accounts: Vec<String>,
+    /// How tall an hour is in a Week, in pixels, once it's been pinched.
+    #[serde(default)]
+    pub hour_height: Option<f32>,
+    /// The calendar the last new event went on, for the next one.
+    #[serde(default)]
+    pub new_event_calendar_id: Option<String>,
 }
 
 impl Settings {

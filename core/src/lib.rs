@@ -10,6 +10,7 @@ mod model;
 mod month;
 mod notes;
 mod now;
+mod slot;
 mod upcoming;
 mod week;
 
@@ -37,5 +38,9 @@ pub use notes::{
     COPY_SCHEME,
 };
 pub use now::{find_day_progress, find_next_up, format_starts_in};
+pub use slot::{
+    cover_slots, find_time, find_warmth, move_span, snap_minute, stretch_span, Swipe, SwipePhase,
+    Swiped, SLOT_MINUTES, WARM_FOR,
+};
 pub use upcoming::{list_upcoming, UpcomingDay};
 pub use week::{find_week_start, get_local_midnight, list_days, list_week_days, DaySpan};

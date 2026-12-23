@@ -1,0 +1,296 @@
+//! What you've just changed, shown over what was last read: an event moved
+//! by hand, or one just made. It shows straight away, and goes once Google
+//! has been read again and says the same.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use calenbear_core::CalendarEvent;
+
+/// A meeting's other copies (your other account's, the Mac's) can take a
+/// while to hear about a move. After this, they're believed.
+const COPIES_CATCH_UP: Duration = Duration::from_secs(120);
+
+/// Reads that show the change: ones started from this generation on.
+#[derive(Clone, Copy, Debug)]
+struct SavedAt {
+    generation: u64,
+    at: Instant,
+}
+
+struct Moved {
+    span: (i64, i64),
+    /// The copy the change was made to, whose next read is the truth.
+    is_changed_copy: bool,
+    saved: Option<SavedAt>,
+    /// A change already saved but not yet read, which this one's on top of:
+    /// what to show again if this one's put back.
+    before: Option<Box<Moved>>,
+}
+
+impl Moved {
+    /// Whether the read of `events`, started as `generation`, says all there
+    /// is to say about it.
+    fn is_settled(
+        &self,
+        id: &str,
+        generation: u64,
+        events: &[CalendarEvent],
+        now: Instant,
+    ) -> bool {
+        let Some(saved) = self.saved.filter(|s| s.generation <= generation) else {
+            return false;
+        };
+        if now.saturating_duration_since(saved.at) > COPIES_CATCH_UP {
+            return true;
+        }
+        let Some(read) = events.iter().find(|event| event.id == *id) else {
+            return false;
+        };
+        self.is_changed_copy || (read.starts_at, read.ends_at) == self.span
+    }
+}
+
+struct Made {
+    event: CalendarEvent,
+    saved: Option<SavedAt>,
+}
+
+#[derive(Default)]
+pub struct ShownEdits {
+    moved: HashMap<String, Moved>,
+    made: Vec<Made>,
+    /// The id each event made here first showed under, by Google's id for
+    /// it, so it stays the same box on screen.
+    first_ids: HashMap<String, String>,
+}
+
+impl ShownEdits {
+    /// Shows every copy at `span`, the change being made to `changed_copy`.
+    pub fn move_copies(&mut self, copy_ids: &[String], changed_copy: &str, span: (i64, i64)) {
+        for id in copy_ids {
+            let before = self.moved.remove(id).filter(|m| m.saved.is_some());
+            let moved = Moved {
+                span,
+                is_changed_copy: id == changed_copy,
+                saved: None,
+                before: before.map(Box::new),
+            };
+            self.moved.insert(id.clone(), moved);
+        }
+    }
+
+    /// Shows them as they were before the last move: as last read, or as
+    /// saved since.
+    pub fn put_back(&mut self, copy_ids: &[String]) {
+        for id in copy_ids {
+            if let Some(before) = self.moved.remove(id).and_then(|moved| moved.before) {
+                self.moved.insert(id.clone(), *before);
+            }
+        }
+    }
+
+    /// Google took the change: reads from `generation` on show it.
+    pub fn note_saved(&mut self, copy_ids: &[String], generation: u64, at: Instant) {
+        for id in copy_ids {
+            if let Some(moved) = self.moved.get_mut(id) {
+                moved.saved = Some(SavedAt { generation, at });
+                moved.before = None;
+            }
+        }
+    }
+
+    /// Shows an event being made, under an id of its own.
+    pub fn add_made(&mut self, event: CalendarEvent) {
+        self.made.push(Made { event, saved: None });
+    }
+
+    /// Google made the event shown as `first_id`: reads from `generation`
+    /// on have it.
+    pub fn note_made(
+        &mut self,
+        first_id: &str,
+        event: CalendarEvent,
+        generation: u64,
+        at: Instant,
+    ) {
+        let Some(made) = self.made.iter_mut().find(|m| m.event.id == first_id) else {
+            return;
+        };
+        self.first_ids
+            .insert(event.id.clone(), first_id.to_string());
+        made.event = event;
+        made.saved = Some(SavedAt { generation, at });
+    }
+
+    pub fn remove_made(&mut self, id: &str) {
+        self.made.retain(|made| made.event.id != id);
+    }
+
+    /// Lets go of what the read of `events`, started as `generation`, makes
+    /// plain.
+    pub fn note_read(&mut self, generation: u64, events: &[CalendarEvent], now: Instant) {
+        self.moved.retain(|id, moved| {
+            if moved
+                .before
+                .as_ref()
+                .is_some_and(|before| before.is_settled(id, generation, events, now))
+            {
+                moved.before = None;
+            }
+            !moved.is_settled(id, generation, events, now)
+        });
+        self.made.retain(|made| {
+            let Some(saved) = made.saved.filter(|s| s.generation <= generation) else {
+                return true;
+            };
+            let is_read = events.iter().any(|event| event.id == made.event.id);
+            !is_read && now.saturating_duration_since(saved.at) <= COPIES_CATCH_UP
+        });
+    }
+
+    /// Where `event` is shown.
+    pub fn find_span(&self, event: &CalendarEvent) -> (i64, i64) {
+        self.moved
+            .get(&event.id)
+            .map_or((event.starts_at, event.ends_at), |moved| moved.span)
+    }
+
+    /// `event` as it's shown.
+    pub fn apply(&self, event: &CalendarEvent) -> CalendarEvent {
+        let (starts_at, ends_at) = self.find_span(event);
+        CalendarEvent {
+            starts_at,
+            ends_at,
+            ..event.clone()
+        }
+    }
+
+    #[cfg(test)]
+    fn is_moved(&self, id: &str) -> bool {
+        self.moved.contains_key(id)
+    }
+
+    pub fn list_made(&self) -> impl Iterator<Item = &CalendarEvent> {
+        self.made.iter().map(|made| &made.event)
+    }
+
+    pub fn list_moved_ids(&self) -> impl Iterator<Item = &String> {
+        self.moved.keys()
+    }
+
+    /// The id to know an event's box by from frame to frame.
+    pub fn find_first_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.first_ids.get(id).map_or(id, String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calenbear_core::Participation;
+
+    fn event(id: &str, starts_at: i64) -> CalendarEvent {
+        CalendarEvent {
+            id: id.into(),
+            invite_uid: None,
+            calendar_id: "me".into(),
+            title: "Squash".into(),
+            starts_at,
+            ends_at: starts_at + 3600,
+            all_day: false,
+            location: None,
+            notes: None,
+            url: None,
+            participation: Participation::NotInvited,
+            guests: Vec::new(),
+            editable: true,
+            busy_only: false,
+            answerable: false,
+            organised_by_you: true,
+            from_google: true,
+            repeats: false,
+        }
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_read_begun_before_the_save_doesnt_flick_it_back() {
+        let mut edits = ShownEdits::default();
+        let now = Instant::now();
+        edits.move_copies(&ids(&["a"]), "a", (900, 4500));
+        edits.note_read(5, &[event("a", 0)], now);
+        edits.note_saved(&ids(&["a"]), 7, now);
+        edits.note_read(6, &[event("a", 0)], now);
+        assert_eq!(edits.find_span(&event("a", 0)), (900, 4500));
+        edits.note_read(7, &[event("a", 900)], now);
+        assert!(!edits.is_moved("a"));
+    }
+
+    #[test]
+    fn a_read_after_the_save_is_believed_whatever_it_says() {
+        let mut edits = ShownEdits::default();
+        let now = Instant::now();
+        edits.move_copies(&ids(&["a"]), "a", (900, 4500));
+        edits.note_saved(&ids(&["a"]), 7, now);
+        // Another month: it says nothing about this event.
+        edits.note_read(7, &[event("other", 0)], now);
+        assert!(edits.is_moved("a"));
+        // Someone moved it again.
+        edits.note_read(8, &[event("a", 1800)], now);
+        assert_eq!(edits.find_span(&event("a", 1800)), (1800, 5400));
+    }
+
+    #[test]
+    fn a_slower_copy_stays_with_it_until_it_catches_up() {
+        let mut edits = ShownEdits::default();
+        let now = Instant::now();
+        edits.move_copies(&ids(&["a", "b"]), "a", (900, 4500));
+        edits.note_saved(&ids(&["a", "b"]), 7, now);
+        edits.note_read(7, &[event("a", 900), event("b", 0)], now);
+        assert_eq!(edits.find_span(&event("b", 0)), (900, 4500));
+        edits.note_read(8, &[event("b", 900)], now);
+        assert!(!edits.is_moved("b"));
+        // One that never hears about it is believed in the end.
+        edits.move_copies(&ids(&["b"]), "a", (900, 4500));
+        edits.note_saved(&ids(&["b"]), 9, now);
+        edits.note_read(9, &[event("b", 0)], now + Duration::from_secs(121));
+        assert!(!edits.is_moved("b"));
+    }
+
+    #[test]
+    fn an_undo_not_gone_ahead_with_leaves_it_where_it_was_saved() {
+        let mut edits = ShownEdits::default();
+        let now = Instant::now();
+        edits.move_copies(&ids(&["a"]), "a", (900, 4500));
+        edits.note_saved(&ids(&["a"]), 7, now);
+        edits.move_copies(&ids(&["a"]), "a", (0, 3600));
+        edits.put_back(&ids(&["a"]));
+        assert_eq!(edits.find_span(&event("a", 0)), (900, 4500));
+        // Read while it was being asked about: the read's right.
+        edits.move_copies(&ids(&["a"]), "a", (0, 3600));
+        edits.note_read(7, &[event("a", 900)], now);
+        assert!(edits.is_moved("a"));
+        edits.put_back(&ids(&["a"]));
+        assert!(!edits.is_moved("a"));
+    }
+
+    #[test]
+    fn a_made_event_stays_the_same_box_until_its_read() {
+        let mut edits = ShownEdits::default();
+        let now = Instant::now();
+        edits.add_made(event("new-1", 0));
+        edits.note_read(3, &[], now);
+        assert_eq!(edits.list_made().count(), 1);
+        edits.note_made("new-1", event("google|x", 0), 4, now);
+        assert_eq!(edits.find_first_id("google|x"), "new-1");
+        edits.note_read(3, &[], now);
+        assert_eq!(edits.list_made().count(), 1);
+        edits.note_read(4, &[event("google|x", 0)], now);
+        assert_eq!(edits.list_made().count(), 0);
+        assert_eq!(edits.find_first_id("google|x"), "new-1");
+    }
+}

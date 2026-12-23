@@ -143,6 +143,54 @@ impl GoogleAccount {
             .patch_event(&calendar, &event, was.etag(), &changes, was.has_guests)?;
         Ok(true)
     }
+
+    /// Adds an event called `title` to `calendar` (one of this account's),
+    /// with nobody invited.
+    pub fn create_event(
+        &self,
+        calendar: &CalendarInfo,
+        title: &str,
+        starts_at: i64,
+        ends_at: i64,
+    ) -> Result<CreatedEvent, GoogleError> {
+        let google_id = convert::google_calendar_id(&self.email, &calendar.id)
+            .ok_or(GoogleError::NotThisAccount)?;
+        let made = self
+            .session
+            .insert_event(google_id, &edit::to_new_event(title, starts_at, ends_at)?)?;
+        let event = convert::to_calendar_event(&self.email, calendar, &made)
+            .ok_or_else(|| GoogleError::BadAnswer("no start or end".into()))?;
+        Ok(CreatedEvent {
+            event,
+            etag: made["etag"].as_str().unwrap_or_default().to_string(),
+        })
+    }
+
+    /// Takes back an event `create_event` just made. Fails if it has been
+    /// changed since: it's more than what was made here by then.
+    pub fn delete_created(&self, created: &CreatedEvent) -> Result<(), GoogleError> {
+        let (calendar, event) = convert::google_event_id(&self.email, &created.event.id)
+            .ok_or(GoogleError::NotThisAccount)?;
+        self.session.delete_event(&calendar, &event, &created.etag)
+    }
+}
+
+/// An event made here, and Google's version of it as made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedEvent {
+    pub event: CalendarEvent,
+    etag: String,
+}
+
+impl CreatedEvent {
+    /// The same event as Google has it now, as `read`, so it can be deleted
+    /// though it's changed since it was made.
+    pub fn as_read(self, read: &EditableEvent) -> Self {
+        Self {
+            etag: read.etag.clone(),
+            ..self
+        }
+    }
 }
 
 /// Whether a calendar or event id is one of this account's.

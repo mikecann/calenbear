@@ -126,6 +126,18 @@ impl MonthLoad {
         }
     }
 
+    /// Drops an event deleted here, before the next read does.
+    pub fn remove_event(&mut self, id: &str) {
+        if let MonthLoad::Ready { events }
+        | MonthLoad::Reading {
+            stale: Some(events),
+            ..
+        } = self
+        {
+            Rc::make_mut(events).retain(|event| event.id != id);
+        }
+    }
+
     pub fn is_reading(&self) -> bool {
         matches!(self, MonthLoad::Reading { .. })
     }
@@ -175,6 +187,7 @@ mod tests {
             answerable: false,
             organised_by_you: false,
             from_google: false,
+            repeats: false,
         }
     }
 

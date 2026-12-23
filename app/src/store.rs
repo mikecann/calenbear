@@ -6,13 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calenbear_core::{
-    get_local_midnight, list_visible_events, merge_duplicate_invites, notes_to_text, CalendarEvent,
-    CalendarInfo, EventDraft, MergedEvent, Participation,
+    get_local_midnight, list_visible_events, merge_duplicate_invites, name_guest, notes_to_text,
+    CalendarEvent, CalendarInfo, EventDraft, MergedEvent, Participation,
 };
-use calenbear_google::ClientFileProblem;
+use calenbear_google::{ClientFileProblem, CreatedEvent};
 use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
@@ -21,10 +21,13 @@ use gpui_kit::*;
 use crate::access::{transition_access, Access, AccessEvent};
 use crate::editing::{transition_editing, EditSession, Editing, EditingEvent};
 use crate::month_load::{transition_month, MonthLoad, MonthLoadEvent};
+use crate::moving::{transition_moving, Guests, Move, Moving, MovingEvent};
 use crate::settings::Settings;
+use crate::shown_edits::ShownEdits;
 use crate::sign_in::{transition_sign_in, GoogleSignIn, SignInEvent};
-use crate::source::{AccountProblem, AnswerOutcome, Source};
+use crate::source::{AccountProblem, AnswerOutcome, MoveOutcome, Source};
 use crate::theme;
+use crate::ui::{format_clock_at, format_moment};
 
 /// Calendar changes come in bursts; one reload per burst.
 const CHANGE_SETTLE: Duration = Duration::from_millis(300);
@@ -34,6 +37,12 @@ const CLOCK_TICK: Duration = Duration::from_secs(30);
 /// How often Google is asked again: it doesn't say when something changes,
 /// as the Mac's calendar store does.
 const GOOGLE_POLL: Duration = Duration::from_secs(90);
+/// How long a notice ("Moved to Thu 2:30 pm") stays up.
+const NOTICE_FOR: Duration = Duration::from_secs(7);
+/// A calendar turned on this recently unfolds its events as they arrive.
+const UNFOLDS_FOR: Duration = Duration::from_secs(8);
+/// How long an event answered "Going" is swept green for.
+pub const SWEEP_FOR: Duration = Duration::from_millis(650);
 /// How long a Google sign-in waits for the browser to come back.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
 
@@ -82,10 +91,37 @@ type MonthKey = NaiveDate;
 
 /// Something a panel or the window should react to.
 pub enum StoreEvent {
-    /// An event was picked: the Details panel should show.
-    Picked,
+    /// An event was picked: the Details panel should show, and the event
+    /// fly there from where it was clicked.
+    Picked { from: Option<Bounds<Pixels>> },
+    /// An event picked in a list: a Week in view should bring it into view.
+    Reveal { starts_at: i64, all_day: bool },
     /// A day was picked in the Month panel: a Week panel should show it.
     ShowWeekOf(NaiveDate),
+}
+
+/// Something just done, said along the bottom for a few seconds.
+#[derive(Clone, Debug)]
+pub struct Notice {
+    /// Tells one from the next, for its arrival and its going.
+    pub id: u64,
+    pub text: String,
+    pub undo: Option<Undo>,
+}
+
+/// What a notice's Undo takes back.
+#[derive(Clone, Debug)]
+pub enum Undo {
+    Move(Move),
+    /// Each copy's answer before.
+    Answer(Vec<(String, Participation)>),
+    Made(Box<CreatedEvent>),
+}
+
+/// An event just answered "Going", for the sweep of green over it.
+struct Sweep {
+    copy_ids: Vec<String>,
+    began: Instant,
 }
 
 pub struct CalendarStore {
@@ -109,6 +145,18 @@ pub struct CalendarStore {
     google_clients: Result<Vec<String>, ClientFileProblem>,
     answering: Answering,
     editing: Editing,
+    /// Moves on the go, each by a number of its own.
+    moves: Vec<(u64, Moving)>,
+    edits: ShownEdits,
+    notice: Option<Notice>,
+    _clear_notice: Option<Task<()>>,
+    sweep: Option<Sweep>,
+    /// Calendars just turned on, and when.
+    unfolding: HashMap<String, Instant>,
+    /// What was hidden before one calendar was shown alone.
+    hidden_before_solo: Option<BTreeSet<String>>,
+    /// Numbers for moves, notices and events being made.
+    next_number: u64,
     reads: Vec<Task<()>>,
     background_tasks: Vec<Task<()>>,
 }
@@ -140,6 +188,14 @@ impl CalendarStore {
             }),
             answering: Answering::Idle,
             editing: Editing::Idle,
+            moves: Vec::new(),
+            edits: ShownEdits::default(),
+            notice: None,
+            _clear_notice: None,
+            sweep: None,
+            unfolding: HashMap::new(),
+            hidden_before_solo: None,
+            next_number: 0,
             reads: Vec::new(),
             background_tasks: Vec::new(),
         };
@@ -312,6 +368,16 @@ impl CalendarStore {
                 .spawn(async move { source.list_events(starts_at, ends_at, &hidden, store_access) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                // Only what this read says: a calendar it couldn't read
+                // keeps its old events, which say nothing of a change.
+                let is_current = matches!(
+                    this.months.get(&month),
+                    Some(MonthLoad::Reading { generation: g, .. }) if *g == generation
+                );
+                if let (true, Ok(read)) = (is_current, &result) {
+                    this.edits
+                        .note_read(generation, &read.events, Instant::now());
+                }
                 let finished = transition_month(
                     this.months.get(&month),
                     MonthLoadEvent::ReadFinished { generation, result },
@@ -391,15 +457,22 @@ impl CalendarStore {
     fn list_copies_between(&self, starts_at: i64, ends_at: i64) -> Vec<CalendarEvent> {
         let hidden = &self.settings.hidden_calendar_ids;
         let mut seen: HashSet<&str> = HashSet::new();
+        // One just moved here from another month is only in that one's read.
+        let moved_in = self
+            .edits
+            .list_moved_ids()
+            .filter_map(|id| self.find_read_copy(id));
         list_months_between(starts_at, ends_at)
             .into_iter()
             .filter_map(|month| self.months.get(&month))
             .flat_map(MonthLoad::list_events)
-            .filter(|e| is_between(e, starts_at, ends_at))
+            .chain(moved_in)
+            .chain(self.edits.list_made())
+            .filter(|e| is_between(self.edits.find_span(e), starts_at, ends_at))
             .filter(|e| !hidden.contains(&e.calendar_id))
             // An event over a month's end is in both months' reads.
             .filter(|e| seen.insert(e.id.as_str()))
-            .cloned()
+            .map(|e| self.edits.apply(e))
             .collect()
     }
 
@@ -435,9 +508,13 @@ impl CalendarStore {
     pub fn toggle_calendar(&mut self, calendar_id: &str, cx: &mut Context<Self>) {
         let hidden = &mut self.settings.hidden_calendar_ids;
         let shown = hidden.remove(calendar_id);
-        if !shown {
+        if shown {
+            self.unfolding
+                .insert(calendar_id.to_string(), Instant::now());
+        } else {
             hidden.insert(calendar_id.to_string());
         }
+        self.hidden_before_solo = None;
         self.settings.save();
         // Hidden Google calendars aren't read, so one turned on is read now.
         if shown && calendar_id.starts_with("google|") {
@@ -445,6 +522,44 @@ impl CalendarStore {
         }
         self.refresh_picked();
         cx.notify();
+    }
+
+    /// Shows one calendar alone, or, when it's already alone, the ones
+    /// that were on before.
+    pub fn solo_calendar(&mut self, calendar_id: &str, cx: &mut Context<Self>) {
+        let everything: BTreeSet<String> = self.calendars.iter().map(|c| c.id.clone()).collect();
+        let hidden = &self.settings.hidden_calendar_ids;
+        let is_alone = everything
+            .iter()
+            .all(|id| hidden.contains(id) != (id == calendar_id));
+        let next = if is_alone {
+            self.hidden_before_solo.take().unwrap_or_default()
+        } else {
+            self.hidden_before_solo = Some(hidden.clone());
+            // A hidden calendar that isn't there now stays hidden.
+            let mut next: BTreeSet<String> = hidden.union(&everything).cloned().collect();
+            next.remove(calendar_id);
+            next
+        };
+        let turned_on: Vec<String> = hidden.difference(&next).cloned().collect();
+        for id in &turned_on {
+            self.unfolding.insert(id.clone(), Instant::now());
+        }
+        self.settings.hidden_calendar_ids = next;
+        self.settings.save();
+        // Hidden Google calendars aren't read, so ones turned on are now.
+        if turned_on.iter().any(|id| id.starts_with("google|")) {
+            self.read_everything(cx);
+        }
+        self.refresh_picked();
+        cx.notify();
+    }
+
+    /// Whether a calendar was turned on just now, so its events unfold.
+    pub fn is_unfolding(&self, calendar_id: &str) -> bool {
+        self.unfolding
+            .get(calendar_id)
+            .is_some_and(|at| at.elapsed() < UNFOLDS_FOR)
     }
 
     pub fn google_accounts(&self) -> &[String] {
@@ -636,6 +751,11 @@ impl CalendarStore {
         }
         let before: Vec<(String, Participation)> =
             self.set_participation(&copy_ids, choice.to_participation());
+        self.sweep = (choice == AnswerChoice::Yes).then(|| Sweep {
+            copy_ids: event.copy_ids.clone(),
+            began: Instant::now(),
+        });
+        self.clear_notice();
         self.answering = Answering::Sending {
             event_id: event_id.clone(),
             answer: choice,
@@ -658,15 +778,24 @@ impl CalendarStore {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // Only the copies that weren't answered go back.
-                for (id, participation) in before {
-                    if outcome.failed.iter().any(|(failed, _)| *failed == id) {
-                        this.set_participation(&[id], participation);
+                for (id, participation) in &before {
+                    if outcome.failed.iter().any(|(failed, _)| failed == id) {
+                        this.set_participation(std::slice::from_ref(id), *participation);
                     }
                 }
                 this.answering = match outcome.describe_failure() {
                     Some(reason) => Answering::Failed { event_id, reason },
                     None => Answering::Idle,
                 };
+                // It has gone from the panels, so say where, and offer it
+                // back.
+                if choice == AnswerChoice::No && outcome.failed.is_empty() {
+                    this.show_notice(
+                        "You're not going, so it's hidden".into(),
+                        Some(Undo::Answer(before)),
+                        cx,
+                    );
+                }
                 if this.source.is_mac() {
                     this.read_everything(cx);
                 }
@@ -823,13 +952,19 @@ impl CalendarStore {
         self.background_tasks.push(task);
     }
 
-    /// The copy `copy_id` from the months read.
+    /// The copy `copy_id` as it's shown.
     fn find_copy(&self, copy_id: &str) -> Option<CalendarEvent> {
+        self.find_read_copy(copy_id)
+            .or_else(|| self.edits.list_made().find(|event| event.id == copy_id))
+            .map(|event| self.edits.apply(event))
+    }
+
+    /// The copy `copy_id` from the months read, as it was read.
+    fn find_read_copy(&self, copy_id: &str) -> Option<&CalendarEvent> {
         self.months
             .values()
             .flat_map(|load| load.list_events())
             .find(|event| event.id == copy_id)
-            .cloned()
     }
 
     /// A saved edit, shown before Google's copy is read again.
@@ -845,6 +980,15 @@ impl CalendarStore {
             .as_ref()
             .is_none_or(|was| was.place.trim() != now.place.trim());
         let other_ids = self.list_other_copy_ids(copy_id);
+        // Moved: every copy goes with it until the reads say so.
+        let times = (now.starts_at, now.ends_at);
+        if was.as_ref().map(|was| (was.starts_at, was.ends_at)) != Some(times) {
+            let mut copy_ids: Vec<String> = other_ids.iter().cloned().collect();
+            copy_ids.push(copy_id.to_string());
+            self.edits.move_copies(&copy_ids, copy_id, times);
+            self.edits
+                .note_saved(&copy_ids, self.next_generation + 1, Instant::now());
+        }
         for load in self.months.values_mut() {
             load.edit_events(|event| {
                 if other_ids.contains(&event.id) {
@@ -855,8 +999,6 @@ impl CalendarStore {
                 }
                 event.title = now.title.trim().to_string();
                 event.location = Some(now.place.trim().to_string()).filter(|p| !p.is_empty());
-                event.starts_at = now.starts_at;
-                event.ends_at = now.ends_at;
                 // Unchanged notes keep the call details Google adds.
                 if notes_changed {
                     event.notes = Some(now.notes.trim_end().to_string()).filter(|n| !n.is_empty());
@@ -884,6 +1026,434 @@ impl CalendarStore {
             .unwrap_or_default()
     }
 
+    /// Why `event` can't be picked up and moved, or `None` when it can.
+    pub fn find_why_fixed(&self, event: &MergedEvent) -> Option<String> {
+        let is_changing = |id: &String| {
+            self.moves
+                .iter()
+                // One still waiting for a yes can be picked up again.
+                .filter(|(_, moving)| !matches!(moving, Moving::Asking(_)))
+                .any(|(_, moving)| moving.what().copy_ids.contains(id))
+        };
+        let is_being_made = event.editable_id.is_none() && event.shown.id.starts_with("new-");
+        if is_being_made || event.copy_ids.iter().any(is_changing) {
+            return Some("Still saving the last change to this one".into());
+        }
+        if let Some(copy_id) = &event.editable_id {
+            let is_open = self.editing.copy_id() == Some(copy_id);
+            return is_open.then(|| "Finish editing it in Details first".into());
+        }
+        let organizer = event
+            .shown
+            .guests
+            .iter()
+            .find(|guest| guest.organizer && !guest.is_me);
+        if let Some(organizer) = organizer {
+            let name = name_guest(organizer);
+            // "Jordan Lee" as "Jordan"; an address stays whole.
+            let name = name.split_whitespace().next().unwrap_or(&name).to_string();
+            return Some(format!(
+                "This is {name}'s meeting, so only they can move it"
+            ));
+        }
+        let is_yours = self
+            .find_calendar(&event.shown.calendar_id)
+            .is_some_and(|calendar| calendar.writable);
+        Some(if is_yours && !event.shown.from_google {
+            "Calenbear can only move events on Google calendars".into()
+        } else {
+            "This one isn't yours to move".into()
+        })
+    }
+
+    /// Puts `event` at `span` (its start and end): there straight away, and
+    /// saved to Google, once you've said yes if anyone would be emailed.
+    pub fn move_event(&mut self, event: &MergedEvent, span: (i64, i64), cx: &mut Context<Self>) {
+        let Some(copy_id) = event.editable_id.clone() else {
+            return;
+        };
+        if self.find_why_fixed(event).is_some() {
+            return;
+        }
+        // One question at a time: the last one unanswered is a no. So it
+        // moves from where it was before that, not from where it's shown.
+        self.put_back_move(cx);
+        let was = self
+            .find_copy(&copy_id)
+            .map_or((event.shown.starts_at, event.shown.ends_at), |copy| {
+                (copy.starts_at, copy.ends_at)
+            });
+        if span == was {
+            return;
+        }
+        let guests = event.shown.guests.iter().filter(|g| !g.is_me).count();
+        self.start_move(
+            Move {
+                copy_id,
+                copy_ids: event.copy_ids.clone(),
+                title: event.shown.title.clone(),
+                was,
+                now: span,
+                guests: if guests == 0 {
+                    Guests::Nobody
+                } else {
+                    Guests::People(guests)
+                },
+                repeats: event.shown.repeats,
+                is_undo: false,
+            },
+            cx,
+        );
+    }
+
+    fn start_move(&mut self, what: Move, cx: &mut Context<Self>) {
+        // One question at a time: the last one unanswered is a no.
+        self.put_back_move(cx);
+        self.clear_notice();
+        self.edits
+            .move_copies(&what.copy_ids, &what.copy_id, what.now);
+        let number = self.take_number();
+        self.moves.push((number, Moving::start(what)));
+        self.run_move(number, cx);
+        self.refresh_picked();
+        cx.notify();
+    }
+
+    /// The move waiting for a yes, if any.
+    pub fn find_move_to_confirm(&self) -> Option<&Move> {
+        self.moves.iter().find_map(|(_, moving)| match moving {
+            Moving::Asking(what) => Some(what),
+            _ => None,
+        })
+    }
+
+    pub fn confirm_move(&mut self, cx: &mut Context<Self>) {
+        self.answer_move(MovingEvent::Confirmed, cx);
+    }
+
+    /// Puts back the move waiting for a yes. Whether there was one.
+    pub fn put_back_move(&mut self, cx: &mut Context<Self>) -> bool {
+        self.answer_move(MovingEvent::PutBack, cx)
+    }
+
+    fn answer_move(&mut self, event: MovingEvent, cx: &mut Context<Self>) -> bool {
+        let asking = self
+            .moves
+            .iter()
+            .find(|(_, moving)| matches!(moving, Moving::Asking(_)))
+            .map(|(number, _)| *number);
+        asking.is_some_and(|number| self.step_move(number, event, cx))
+    }
+
+    /// Moves the move `number` on, and does what its new state calls for.
+    fn step_move(&mut self, number: u64, event: MovingEvent, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.moves.iter().position(|(n, _)| *n == number) else {
+            return false;
+        };
+        let Ok(next) = transition_moving(self.moves[index].1.clone(), event) else {
+            return false;
+        };
+        self.moves[index].1 = next.clone();
+        match next {
+            Moving::Asking(_) => {}
+            Moving::Saving { .. } => self.run_move(number, cx),
+            Moving::Saved(what) => {
+                self.moves.remove(index);
+                self.edits
+                    .note_saved(&what.copy_ids, self.next_generation + 1, Instant::now());
+                let undo = (!what.is_undo).then(|| Undo::Move(what.undo()));
+                self.show_notice(describe_move(&what), undo, cx);
+                if self.source.is_mac() {
+                    self.read_everything(cx);
+                }
+            }
+            Moving::PutBack(what) => {
+                self.moves.remove(index);
+                self.edits.put_back(&what.copy_ids);
+            }
+            Moving::Failed { what, reason } => {
+                self.moves.remove(index);
+                self.edits.put_back(&what.copy_ids);
+                self.show_notice(format!("Couldn't move it: {reason}"), None, cx);
+                if self.source.is_mac() {
+                    self.read_everything(cx);
+                }
+            }
+        }
+        self.refresh_picked();
+        cx.notify();
+        true
+    }
+
+    /// Sends the move `number` to Google, if that's where it's up to.
+    fn run_move(&mut self, number: u64, cx: &mut Context<Self>) {
+        let saving = self.moves.iter().find(|(n, _)| *n == number);
+        let Some((_, Moving::Saving { what, may_email })) = saving.cloned() else {
+            return;
+        };
+        let source = self.source.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match &source {
+                        Source::Mac(mac) => {
+                            mac.move_event(&what.copy_id, what.was, what.now, may_email)
+                        }
+                        Source::Demo => MoveOutcome::Saved,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let event = match outcome {
+                    MoveOutcome::Saved => MovingEvent::Saved(Ok(())),
+                    MoveOutcome::HasGuests => MovingEvent::GuestsFound,
+                    MoveOutcome::Failed(reason) => MovingEvent::Saved(Err(reason)),
+                };
+                this.step_move(number, event, cx);
+            });
+        });
+        self.keep_task(task);
+    }
+
+    /// The calendars a new event can go on, the one it goes on first: the
+    /// last one used, or an account's own.
+    pub fn list_calendars_to_add_to(&self) -> Vec<CalendarInfo> {
+        let mut calendars: Vec<CalendarInfo> = self
+            .calendars
+            .iter()
+            .filter(|c| c.owned && !self.is_hidden(&c.id))
+            .filter(|c| c.id.starts_with("google|") || !self.source.is_mac())
+            .cloned()
+            .collect();
+        let last_used = self.settings.new_event_calendar_id.as_deref();
+        calendars.sort_by_key(|c| {
+            // A primary calendar's Google id is the address.
+            let is_primary = c.id.ends_with(&format!("|{}", c.account));
+            (Some(c.id.as_str()) != last_used, !is_primary)
+        });
+        calendars
+    }
+
+    /// Adds an event called `title` at `span` to the calendar
+    /// `calendar_id`: there straight away, and saved to Google. The id its
+    /// box is known by (`find_box_id`).
+    pub fn create_event(
+        &mut self,
+        title: &str,
+        span: (i64, i64),
+        calendar_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let calendar = self.find_calendar(calendar_id).cloned()?;
+        self.settings.new_event_calendar_id = Some(calendar_id.to_string());
+        self.settings.save();
+        let title = title.trim().to_string();
+        let first_id = format!("new-{}", self.take_number());
+        let shown = CalendarEvent {
+            id: first_id.clone(),
+            invite_uid: None,
+            calendar_id: calendar_id.to_string(),
+            title: title.clone(),
+            starts_at: span.0,
+            ends_at: span.1,
+            all_day: false,
+            location: None,
+            notes: None,
+            url: None,
+            participation: Participation::NotInvited,
+            guests: Vec::new(),
+            // Not until Google has it, except on made-up data.
+            editable: !self.source.is_mac(),
+            busy_only: false,
+            answerable: false,
+            organised_by_you: true,
+            from_google: true,
+            repeats: false,
+        };
+        self.edits.add_made(shown);
+        cx.notify();
+        let box_id = first_id.clone();
+        let source = self.source.clone();
+        let calendar_title = calendar.title.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_executor()
+                .spawn(async move {
+                    match &source {
+                        Source::Mac(mac) => mac.create_event(&calendar, &title, span).map(Some),
+                        Source::Demo => Ok(None),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match made {
+                    Ok(Some(created)) => {
+                        this.edits.note_made(
+                            &first_id,
+                            created.event.clone(),
+                            this.next_generation + 1,
+                            Instant::now(),
+                        );
+                        this.show_notice(
+                            format!("Added to {calendar_title}"),
+                            Some(Undo::Made(Box::new(created))),
+                            cx,
+                        );
+                        this.read_everything(cx);
+                    }
+                    Ok(None) => this.show_notice(format!("Added to {calendar_title}"), None, cx),
+                    Err(reason) => {
+                        this.edits.remove_made(&first_id);
+                        this.show_notice(format!("Couldn't add it: {reason}"), None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.keep_task(task);
+        Some(box_id)
+    }
+
+    /// Takes back an event just made here.
+    fn delete_created(&mut self, created: CreatedEvent, cx: &mut Context<Self>) {
+        let Source::Mac(mac) = self.source.clone() else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let id = created.event.id.clone();
+            let deleted = cx
+                .background_executor()
+                .spawn(async move { mac.delete_created(&created) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match deleted {
+                    Ok(()) => {
+                        this.edits.remove_made(&id);
+                        for load in this.months.values_mut() {
+                            load.remove_event(&id);
+                        }
+                    }
+                    Err(reason) => {
+                        this.show_notice(format!("Couldn't take it back: {reason}"), None, cx)
+                    }
+                }
+                this.read_everything(cx);
+                this.refresh_picked();
+                cx.notify();
+            });
+        });
+        self.keep_task(task);
+    }
+
+    /// Puts each copy's answer back to what it was.
+    fn restore_answers(&mut self, before: Vec<(String, Participation)>, cx: &mut Context<Self>) {
+        for (id, participation) in &before {
+            self.set_participation(std::slice::from_ref(id), *participation);
+        }
+        self.refresh_picked();
+        let source = self.source.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let failed = cx
+                .background_executor()
+                .spawn(async move {
+                    let Source::Mac(mac) = &source else {
+                        return None;
+                    };
+                    before.iter().find_map(|(id, participation)| {
+                        mac.answer(std::slice::from_ref(id), to_google_answer(*participation))
+                            .describe_failure()
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(reason) = failed {
+                    this.show_notice(format!("Couldn't undo it: {reason}"), None, cx);
+                }
+                if this.source.is_mac() {
+                    this.read_everything(cx);
+                }
+                cx.notify();
+            });
+        });
+        self.keep_task(task);
+    }
+
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    pub fn show_notice(&mut self, text: String, undo: Option<Undo>, cx: &mut Context<Self>) {
+        let id = self.take_number();
+        self.notice = Some(Notice { id, text, undo });
+        self._clear_notice = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_notice();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn clear_notice(&mut self) {
+        self.notice = None;
+        self._clear_notice = None;
+    }
+
+    /// Takes back what the notice up now says was done.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        let undo = self.notice.take().and_then(|notice| notice.undo);
+        self.clear_notice();
+        match undo {
+            Some(Undo::Move(what)) => self.start_move(what, cx),
+            Some(Undo::Answer(before)) => self.restore_answers(before, cx),
+            Some(Undo::Made(created)) => self.delete_created(*created, cx),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// When the sweep of green over an event just answered "Going" began.
+    pub fn find_sweep(&self, event: &MergedEvent) -> Option<Instant> {
+        self.sweep
+            .as_ref()
+            .filter(|sweep| sweep.began.elapsed() < SWEEP_FOR)
+            .filter(|sweep| sweep.copy_ids.iter().any(|id| event.copy_ids.contains(id)))
+            .map(|sweep| sweep.began)
+    }
+
+    pub fn is_sweeping(&self) -> bool {
+        self.sweep
+            .as_ref()
+            .is_some_and(|sweep| sweep.began.elapsed() < SWEEP_FOR)
+    }
+
+    /// The id to know an event's box by from frame to frame.
+    pub fn find_box_id(&self, event: &MergedEvent) -> String {
+        self.edits.find_first_id(&event.shown.id).to_string()
+    }
+
+    pub fn hour_height(&self) -> Option<f32> {
+        self.settings.hour_height
+    }
+
+    pub fn set_hour_height(&mut self, height: f32) {
+        self.settings.hour_height = Some(height);
+        self.settings.save();
+    }
+
+    fn take_number(&mut self) -> u64 {
+        self.next_number += 1;
+        self.next_number
+    }
+
+    /// Keeps a task until it's done.
+    fn keep_task(&mut self, task: Task<()>) {
+        self.background_tasks.retain(|t| !t.is_ready());
+        self.background_tasks.push(task);
+    }
+
     pub fn picked(&self) -> Option<&MergedEvent> {
         self.picked.as_ref()
     }
@@ -892,7 +1462,18 @@ impl CalendarStore {
         self.picked.as_ref().is_some_and(|p| p.shown.id == event_id)
     }
 
-    pub fn pick(&mut self, event: Option<MergedEvent>, cx: &mut Context<Self>) {
+    /// Picks nothing.
+    pub fn clear_pick(&mut self, cx: &mut Context<Self>) {
+        self.pick(None, None, cx);
+    }
+
+    /// Picks an event, clicked where it's drawn at `from` in the window.
+    pub fn pick(
+        &mut self,
+        event: Option<MergedEvent>,
+        from: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         let picked_something = event.is_some();
         let still_editing = event.as_ref().is_some_and(|event| {
             self.editing
@@ -902,11 +1483,22 @@ impl CalendarStore {
         if !still_editing {
             self.move_editing(EditingEvent::Closed, cx);
         }
+        // It flies to Details once, not each time it's clicked.
+        let was = self.picked.as_ref().map(|p| p.shown.id.clone());
+        let from = from.filter(|_| event.as_ref().map(|e| &e.shown.id) != was.as_ref());
         self.picked = event;
         if picked_something {
-            cx.emit(StoreEvent::Picked);
+            cx.emit(StoreEvent::Picked { from });
         }
         cx.notify();
+    }
+
+    /// Brings an event into view in a Week.
+    pub fn reveal(&mut self, event: &MergedEvent, cx: &mut Context<Self>) {
+        cx.emit(StoreEvent::Reveal {
+            starts_at: event.shown.starts_at,
+            all_day: event.shown.all_day,
+        });
     }
 
     pub fn show_week_of(&mut self, date: NaiveDate, cx: &mut Context<Self>) {
@@ -917,7 +1509,7 @@ impl CalendarStore {
     /// another copy, or gone (deleted, or its calendar hidden).
     fn refresh_picked(&mut self) {
         let Some(picked) = &self.picked else { return };
-        let (starts_at, ends_at) = find_own_span(&picked.shown);
+        let (starts_at, ends_at) = find_own_span(&self.edits.apply(&picked.shown));
         if self.is_reading_between(starts_at, ends_at) {
             return;
         }
@@ -935,10 +1527,10 @@ impl CalendarStore {
     }
 }
 
-/// Whether `event` is in `[starts_at, ends_at)`: it overlaps it, or it's
+/// Whether `event` (its start and end) is in `[starts_at, ends_at)`: it overlaps it, or it's
 /// a copy of no length that starts in it (which overlaps nothing).
-fn is_between(event: &CalendarEvent, starts_at: i64, ends_at: i64) -> bool {
-    event.starts_at < ends_at && (event.ends_at > starts_at || event.starts_at >= starts_at)
+fn is_between(event: (i64, i64), starts_at: i64, ends_at: i64) -> bool {
+    event.0 < ends_at && (event.1 > starts_at || event.0 >= starts_at)
 }
 
 /// The span to look in for `copy`'s other copies, which all start when it
@@ -960,6 +1552,35 @@ fn clear_cleared_details(
     }
     if notes_changed && now.notes.trim().is_empty() {
         event.notes = None;
+    }
+}
+
+/// What to say once a move's saved: where it went, that it was one of a
+/// repeating event's, and that its guests have been told.
+fn describe_move(what: &Move) -> String {
+    let place = if what.is_stretch() {
+        format!("Now ends at {}", format_clock_at(what.now.1))
+    } else {
+        let to = format_moment(what.now.0);
+        match (what.is_undo, what.repeats) {
+            (true, _) => format!("Back to {to}"),
+            (false, true) => format!("Moved just this one to {to}"),
+            (false, false) => format!("Moved to {to}"),
+        }
+    };
+    match what.guests {
+        Guests::Nobody => place,
+        Guests::People(1) => format!("{place}, and emailed its guest"),
+        Guests::People(_) | Guests::Some => format!("{place}, and emailed its guests"),
+    }
+}
+
+fn to_google_answer(participation: Participation) -> calenbear_google::Answer {
+    match participation {
+        Participation::Accepted => calenbear_google::Answer::Yes,
+        Participation::Tentative => calenbear_google::Answer::Maybe,
+        Participation::Declined => calenbear_google::Answer::No,
+        Participation::Pending | Participation::NotInvited => calenbear_google::Answer::NotYet,
     }
 }
 
@@ -1046,6 +1667,7 @@ mod tests {
             answerable: false,
             organised_by_you: false,
             from_google: false,
+            repeats: false,
         }
     }
 
@@ -1056,21 +1678,17 @@ mod tests {
         for shown in [copy("empty", ten, ten), copy("long", ten, ten + 1800)] {
             let (starts_at, ends_at) = find_own_span(&shown);
             for other in [copy("empty", ten, ten), copy("long", ten, ten + 1800)] {
-                assert!(is_between(&other, starts_at, ends_at), "{}", other.id);
+                assert!(
+                    is_between((other.starts_at, other.ends_at), starts_at, ends_at),
+                    "{}",
+                    other.id
+                );
             }
         }
         // Nor does a copy of no length elsewhere count.
         let (starts_at, ends_at) = find_own_span(&copy("long", ten, ten + 1800));
-        assert!(!is_between(
-            &copy("later", ten + 1800, ten + 1800),
-            starts_at,
-            ends_at
-        ));
-        assert!(!is_between(
-            &copy("before", ten - 1, ten - 1),
-            starts_at,
-            ends_at
-        ));
+        assert!(!is_between((ten + 1800, ten + 1800), starts_at, ends_at));
+        assert!(!is_between((ten - 1, ten - 1), starts_at, ends_at));
     }
 
     #[test]
@@ -1109,6 +1727,7 @@ mod tests {
             answerable: false,
             organised_by_you: false,
             from_google: false,
+            repeats: false,
         };
         let now = EventDraft {
             title: "Review".into(),

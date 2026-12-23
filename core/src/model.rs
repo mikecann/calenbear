@@ -140,6 +140,10 @@ pub struct CalendarEvent {
     /// copy can lag behind.
     #[serde(default)]
     pub from_google: bool,
+    /// One of a repeating event's occurrences (as Google says): moving it
+    /// moves this one alone.
+    #[serde(default)]
+    pub repeats: bool,
 }
 
 impl CalendarEvent {

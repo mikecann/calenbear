@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use calenbear_core::CalendarInfo;
 use calenbear_google::ClientFileProblem;
@@ -16,22 +17,56 @@ use threadbear_dock::{
 };
 
 use crate::access::Access;
+use crate::motion::{ease_in_out, ease_out, progress, Feel, FrameClock, Glide};
+use crate::moving::{Guests, Move};
 use crate::panels::{PanelKind, PanelView};
 use crate::settings::find_settings_folder;
 use crate::sign_in::GoogleSignIn;
 use crate::source::{client_file_path, AccountProblem};
-use crate::store::{CalendarStore, StoreEvent};
-use crate::theme::{self, solid};
+use crate::store::{CalendarStore, Notice, StoreEvent};
+use crate::theme::{self, faded, lifted, solid, tinted};
+use crate::ui::{cast_shadow, format_clock_at, format_moment, TipText};
 
 actions!(
     calenbear,
-    [PreviousPeriod, NextPeriod, GoToToday, ClearPick]
+    [PreviousPeriod, NextPeriod, GoToToday, ClearPick, UndoChange]
 );
 
 const SIDEBAR_WIDTH: f32 = 232.;
 /// The strip under the traffic lights, which moves the window.
 const GRIP_HEIGHT: f32 = 52.;
 const DOCK_BAR_HEIGHT: f32 = 34.;
+
+/// How long an event takes to fly to Details.
+const FLIGHT: Duration = Duration::from_millis(340);
+/// How long "Sign out?" waits for the second click.
+const SIGN_OUT_WAITS: Duration = Duration::from_secs(4);
+
+/// A picked event on its way from where it was clicked to Details.
+struct Flight {
+    from: Bounds<Pixels>,
+    title: String,
+    color: u32,
+    began: Instant,
+}
+
+/// What's along the bottom of the window: something just done, or a
+/// question before guests are emailed.
+#[derive(Clone)]
+enum Card {
+    Notice(Notice),
+    Ask(Move),
+}
+
+impl Card {
+    fn is_same(&self, other: &Card) -> bool {
+        match (self, other) {
+            (Card::Notice(a), Card::Notice(b)) => a.id == b.id,
+            (Card::Ask(a), Card::Ask(b)) => a == b,
+            _ => false,
+        }
+    }
+}
 
 /// The panel views, by panel id, made the first time the dock draws each.
 type PanelViews = Rc<RefCell<HashMap<String, PanelView>>>;
@@ -42,6 +77,17 @@ pub struct Shell {
     dock: Entity<DockView>,
     panels: PanelViews,
     focus: FocusHandle,
+    flight: Option<Flight>,
+    /// The card showing, or on its way off, and how far on it is.
+    card: Option<Card>,
+    card_presence: Glide,
+    /// How full each calendar's tick is.
+    ticks: HashMap<String, Glide>,
+    clock: FrameClock,
+    /// The Google account clicked once to sign out of, until it's clicked
+    /// again or forgotten.
+    signing_out: Option<String>,
+    _forget_signing_out: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -74,7 +120,11 @@ impl Shell {
         };
         let dock = cx.new(|cx| DockView::new(model.clone(), content, options, cx));
         let store_events = cx.subscribe(&store, |this, _, event: &StoreEvent, cx| match event {
-            StoreEvent::Picked => this.show_details(cx),
+            StoreEvent::Picked { from } => {
+                this.show_details(cx);
+                this.start_flight(*from, cx);
+            }
+            StoreEvent::Reveal { starts_at, all_day } => this.reveal(*starts_at, *all_day, cx),
             StoreEvent::ShowWeekOf(date) => this.show_week_of(*date, cx),
         });
         let store_changed = cx.observe(&store, |_, _, cx| cx.notify());
@@ -83,6 +133,8 @@ impl Shell {
         let activated = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.store.update(cx, |store, cx| store.recheck_access(cx));
+                // Reduce Motion may have been turned on or off too.
+                gpui_kit::base::apply_system_reduce_motion(cx);
             }
         });
         let layout_changed = cx.observe(&model, |this, _, cx| this.forget_closed_panels(cx));
@@ -94,6 +146,13 @@ impl Shell {
             dock,
             panels,
             focus,
+            flight: None,
+            card: None,
+            card_presence: Glide::at_rest(0.),
+            ticks: HashMap::new(),
+            clock: FrameClock::default(),
+            signing_out: None,
+            _forget_signing_out: None,
             _subscriptions: vec![store_events, store_changed, activated, layout_changed],
         }
     }
@@ -159,6 +218,117 @@ impl Shell {
         });
     }
 
+    /// Sends the event just picked flying from where it was clicked.
+    fn start_flight(&mut self, from: Option<Bounds<Pixels>>, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        self.flight = from
+            .filter(|from| from.size.width > px(2.) && from.size.height > px(2.))
+            .filter(|_| !cx.reduce_motion())
+            .zip(store.picked())
+            .map(|(from, event)| Flight {
+                from,
+                title: event.shown.title.clone(),
+                color: store.find_color(&event.shown.calendar_id),
+                began: Instant::now(),
+            });
+        cx.notify();
+    }
+
+    /// Brings an event picked in a list into view, in a Week already on
+    /// screen: a list click never swaps what's showing.
+    fn reveal(&mut self, starts_at: i64, all_day: bool, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let week = self
+            .list_open_panels(cx)
+            .into_iter()
+            .find(|p| PanelKind::find_for_panel(p) == Some(PanelKind::Week) && model.is_showing(p))
+            .and_then(|id| self.panels.borrow().get(&id).cloned());
+        if let Some(PanelView::Week(week)) = week {
+            week.update(cx, |week, cx| week.reveal(starts_at, all_day, cx));
+        }
+    }
+
+    /// Escape: puts back a move still waiting for a yes, or clears the pick.
+    fn back_out(&mut self, _: &ClearPick, _: &mut Window, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            if !store.put_back_move(cx) {
+                store.clear_pick(cx);
+            }
+        });
+    }
+
+    /// The first click on "Google" asks; a second soon after signs out.
+    fn click_sign_out(&mut self, email: &str, cx: &mut Context<Self>) {
+        if self.signing_out.as_deref() == Some(email) {
+            self.signing_out = None;
+            self.store
+                .update(cx, |store, cx| store.sign_out_of_google(email, cx));
+            return;
+        }
+        self.signing_out = Some(email.to_string());
+        self._forget_signing_out = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SIGN_OUT_WAITS).await;
+            let _ = this.update(cx, |this, cx| {
+                this.signing_out = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Moves the ticks and the card on, and asks for another frame while
+    /// anything's going.
+    fn step_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_still = cx.reduce_motion();
+        // With Reduce Motion everything has long since arrived.
+        let seconds = if is_still {
+            60.
+        } else {
+            self.clock.tick(Instant::now())
+        };
+        let mut moving = false;
+        let store = self.store.read(cx);
+        for calendar in store.calendars() {
+            let full = f64::from(u8::from(!store.is_hidden(&calendar.id)));
+            let tick = self
+                .ticks
+                .entry(calendar.id.clone())
+                .or_insert(Glide::at_rest(full));
+            tick.aim(full);
+            moving |= tick.step(Feel::BOUNCY, seconds, 0.01);
+        }
+        // A question comes before anything there is to say.
+        let next = store
+            .find_move_to_confirm()
+            .cloned()
+            .map(Card::Ask)
+            .or_else(|| store.notice().cloned().map(Card::Notice));
+        match next {
+            Some(next) => {
+                if !self.card.as_ref().is_some_and(|card| card.is_same(&next)) {
+                    self.card_presence.put(0.);
+                    self.card = Some(next);
+                }
+                self.card_presence.aim(1.);
+            }
+            None => self.card_presence.aim(0.),
+        }
+        moving |= self.card_presence.step(Feel::SMOOTH, seconds, 0.005);
+        if self.card_presence.target() == 0. && !self.card_presence.is_moving() {
+            self.card = None;
+        }
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.began.elapsed() >= FLIGHT)
+        {
+            self.flight = None;
+        }
+        if moving || self.flight.is_some() {
+            window.request_animation_frame();
+        }
+    }
+
     /// A day picked in the Month panel: the Week panel last used shows its
     /// week, opened if there's none.
     fn show_week_of(&mut self, date: chrono::NaiveDate, cx: &mut Context<Self>) {
@@ -212,7 +382,8 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.step_motion(window, cx);
         let store = self.store.read(cx);
         let access = store.access();
         // Google accounts don't need the Mac's calendars: with one signed
@@ -250,9 +421,11 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &GoToToday, window, cx| this.step_key_panel(0, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ClearPick, _, cx| {
-                this.store.update(cx, |store, cx| store.pick(None, cx));
+            .on_action(cx.listener(Self::back_out))
+            .on_action(cx.listener(|this, _: &UndoChange, _, cx| {
+                this.store.update(cx, |store, cx| store.undo(cx));
             }))
+            .relative()
             .flex()
             .flex_row()
             .size_full()
@@ -261,6 +434,157 @@ impl Render for Shell {
             .text_sm()
             .child(self.render_sidebar(cx))
             .child(main)
+            .children(self.render_flight(cx))
+            .children(self.render_card(cx))
+    }
+}
+
+// What's drawn over everything: an event flying to Details, and the card
+// along the bottom.
+impl Shell {
+    fn render_flight(&self, cx: &App) -> Option<impl IntoElement> {
+        let flight = self.flight.as_ref()?;
+        let panels = self.panels.borrow();
+        let Some(PanelView::Details(details)) = panels.get("details") else {
+            return None;
+        };
+        let to = details.read(cx).find_title_bounds()?;
+        let through = progress(flight.began, FLIGHT, Instant::now());
+        // Quicker across than down, so it swings round rather than going
+        // straight there.
+        let (across, down) = (ease_out(through) as f32, ease_in_out(through) as f32);
+        let between = |from: Pixels, to: Pixels, part: f32| from + (to - from) * part;
+        let gone = ((through as f32 - 0.7) / 0.3).clamp(0., 1.);
+        Some(
+            div()
+                .absolute()
+                .left(between(flight.from.left(), to.left(), across))
+                .top(between(flight.from.top(), to.top(), down))
+                .w(between(flight.from.size.width, to.size.width, across))
+                .h(between(flight.from.size.height, to.size.height, across))
+                .overflow_hidden()
+                .rounded(px(5.))
+                .border_l(px(4.))
+                .border_color(solid(flight.color))
+                .bg(tinted(flight.color, 0x80))
+                .shadow(cast_shadow(1.))
+                .opacity(0.95 * (1. - gone))
+                .px(px(6.))
+                .py(px(2.))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(lifted(flight.color))
+                .child(div().truncate().child(flight.title.clone())),
+        )
+    }
+
+    fn render_card(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let card = self.card.as_ref()?;
+        let here = self.card_presence.at() as f32;
+        let is_going = self.card_presence.target() == 0.;
+        let button = |id: &'static str, label: &'static str, is_main: bool| {
+            div()
+                .id(id)
+                .px(px(9.))
+                .py(px(3.))
+                .rounded(px(6.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .map(|b| {
+                    if is_main {
+                        b.bg(solid(theme::JOIN_HOVER))
+                            .text_color(solid(0xFFFFFF))
+                            .hover(|b| b.bg(solid(0x4A7BFF)))
+                    } else {
+                        b.text_color(solid(0x8FB0FF))
+                            .hover(|b| b.bg(faded(0xFFFFFF, 0x14)))
+                    }
+                })
+                .child(label)
+        };
+        let (text, buttons) = match card {
+            Card::Notice(notice) => {
+                let store = self.store.clone();
+                let undo = notice.undo.as_ref().map(|_| {
+                    button("undo", "Undo", false).on_click(move |_, _, cx| {
+                        store.update(cx, |store, cx| store.undo(cx));
+                    })
+                });
+                (notice.text.clone(), undo.into_iter().collect::<Vec<_>>())
+            }
+            Card::Ask(what) => {
+                let (yes, no) = if what.is_undo {
+                    ("Put it back", "Leave it")
+                } else if what.is_stretch() {
+                    ("Change it", "Leave it")
+                } else {
+                    ("Move it", "Put it back")
+                };
+                let (confirm, put_back) = (self.store.clone(), self.store.clone());
+                let buttons = vec![
+                    button("move-no", no, false).on_click(move |_, _, cx| {
+                        put_back.update(cx, |store, cx| {
+                            store.put_back_move(cx);
+                        });
+                    }),
+                    button("move-yes", yes, true).on_click(move |_, _, cx| {
+                        confirm.update(cx, |store, cx| store.confirm_move(cx));
+                    }),
+                ];
+                (describe_question(what), buttons)
+            }
+        };
+        let content = div()
+            .id("card")
+            .when(!is_going, |card| card.occlude())
+            .max_w(px(620.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(14.))
+            .pr(px(if buttons.is_empty() { 14. } else { 8. }))
+            .py(px(7.))
+            .rounded(px(10.))
+            .bg(solid(theme::RAISED))
+            .border_1()
+            .border_color(solid(0x3B3D45))
+            .shadow(cast_shadow(1.))
+            .child(div().min_w_0().child(text))
+            .children(buttons.into_iter().map(|button| button.flex_none()));
+        let _ = cx;
+        Some(
+            div()
+                .absolute()
+                .left(px(SIDEBAR_WIDTH))
+                .right_0()
+                .bottom(px(18. + (here - 1.) * 30.))
+                .flex()
+                .justify_center()
+                .opacity(here.clamp(0., 1.))
+                .child(content),
+        )
+    }
+}
+
+/// What to ask before a change that emails people.
+fn describe_question(what: &Move) -> String {
+    let people = match what.guests {
+        Guests::Nobody => "nobody".to_string(),
+        Guests::People(1) => "its guest".to_string(),
+        Guests::People(count) => format!("{count} guests"),
+        Guests::Some => "its guests".to_string(),
+    };
+    let title = &what.title;
+    let this_one = if what.repeats { "just this " } else { "" };
+    if what.is_stretch() {
+        let ends = format_clock_at(what.now.1);
+        return format!("Make {this_one}“{title}” end at {ends}, and email {people}?");
+    }
+    let to = format_moment(what.now.0);
+    if what.is_undo {
+        format!("Put “{title}” back to {to}, and email {people} again?")
+    } else {
+        format!("Move {this_one}“{title}” to {to}, and email {people}?")
     }
 }
 
@@ -305,7 +629,7 @@ impl Shell {
                     .flex_col()
                     .gap(px(1.))
                     .mb(px(14.))
-                    .child(self.render_account_heading(account, is_google))
+                    .child(self.render_account_heading(account, is_google, cx))
                     .children(problem.map(|problem| self.render_problem(account, problem)))
                     .children(
                         calendars
@@ -346,10 +670,15 @@ impl Shell {
     }
 
     /// An account's name over its calendars; a Google account read from
-    /// Google says so, with a way to sign out on hover.
-    fn render_account_heading(&self, account: &str, is_google: bool) -> impl IntoElement {
+    /// Google says so, with a way to sign out in two clicks.
+    fn render_account_heading(
+        &self,
+        account: &str,
+        is_google: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let email = account.to_string();
-        let store = self.store.clone();
+        let is_asking = self.signing_out.as_deref() == Some(account);
         div()
             .id(SharedString::from(format!("account-{account}")))
             .flex()
@@ -365,19 +694,27 @@ impl Shell {
                     div()
                         .id(SharedString::from(format!("sign-out-{account}")))
                         .flex_none()
-                        .text_color(solid(theme::FAINT))
+                        .text_color(solid(if is_asking {
+                            theme::PROBLEM
+                        } else {
+                            theme::FAINT
+                        }))
                         .cursor_pointer()
-                        .hover(|tag| tag.text_color(solid(theme::TEXT)))
+                        .hover(|tag| {
+                            tag.text_color(solid(if is_asking {
+                                theme::PROBLEM
+                            } else {
+                                theme::TEXT
+                            }))
+                        })
                         .tooltip(|_, cx| {
-                            cx.new(|_| {
-                                crate::ui::TipText("Read from Google. Click to sign out.".into())
-                            })
-                            .into()
+                            cx.new(|_| TipText("Read from Google. Click twice to sign out.".into()))
+                                .into()
                         })
-                        .on_click(move |_, _, cx| {
-                            store.update(cx, |store, cx| store.sign_out_of_google(&email, cx));
-                        })
-                        .child("Google"),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.click_sign_out(&email, cx);
+                        }))
+                        .child(if is_asking { "Sign out?" } else { "Google" }),
                 )
             })
     }
@@ -394,7 +731,11 @@ impl Shell {
             .flex_col()
             .gap(px(2.))
             .text_xs()
-            .child(div().text_color(solid(0xE5675C)).child(problem.message))
+            .child(
+                div()
+                    .text_color(solid(theme::PROBLEM))
+                    .child(problem.message),
+            )
             .when(problem.signed_out, |note| {
                 note.child(
                     div()
@@ -466,7 +807,7 @@ impl Shell {
                     .px(px(6.))
                     .text_xs()
                     .text_color(solid(match state {
-                        GoogleSignIn::Failed(_) => 0xE5675C,
+                        GoogleSignIn::Failed(_) => theme::PROBLEM,
                         _ => theme::FAINT,
                     }))
                     .child(note)
@@ -495,13 +836,29 @@ impl Shell {
     ) -> impl IntoElement {
         let is_shown = !self.store.read(cx).is_hidden(&calendar.id);
         let calendar_id = calendar.id.clone();
+        // Fills from the middle, and a little past its edges on the way.
+        let full = self
+            .ticks
+            .get(&calendar.id)
+            .map_or(f64::from(u8::from(is_shown)), Glide::at)
+            .max(0.) as f32;
+        let fill = 12. * full;
         let tick = div()
+            .relative()
             .size(px(12.))
             .flex_none()
             .rounded(px(3.))
             .border_1()
             .border_color(solid(calendar.color))
-            .when(is_shown, |tick| tick.bg(solid(calendar.color)));
+            .child(
+                div()
+                    .absolute()
+                    .left(px((12. - fill) / 2. - 1.))
+                    .top(px((12. - fill) / 2. - 1.))
+                    .size(px(fill))
+                    .rounded(px(3.))
+                    .bg(solid(calendar.color)),
+            );
         let store = self.store.clone();
         div()
             .id(SharedString::from(format!("calendar-{}", calendar.id)))
@@ -513,8 +870,20 @@ impl Shell {
             .rounded(px(6.))
             .cursor_pointer()
             .hover(|row| row.bg(solid(theme::HOVER)))
-            .on_click(move |_, _, cx| {
-                store.update(cx, |store, cx| store.toggle_calendar(&calendar_id, cx));
+            .tooltip_show_delay(Duration::from_millis(900))
+            .tooltip(|_, cx| {
+                cx.new(|_| TipText("Option-click to see only this one".into()))
+                    .into()
+            })
+            .on_click(move |event, _, cx| {
+                let is_solo = event.modifiers().alt;
+                store.update(cx, |store, cx| {
+                    if is_solo {
+                        store.solo_calendar(&calendar_id, cx);
+                    } else {
+                        store.toggle_calendar(&calendar_id, cx);
+                    }
+                });
             })
             .child(tick)
             .child(

@@ -62,6 +62,8 @@ pub enum Answer {
     Yes,
     Maybe,
     No,
+    /// Back to not answered, to undo an answer.
+    NotYet,
 }
 
 impl Answer {
@@ -70,6 +72,7 @@ impl Answer {
             Answer::Yes => "accepted",
             Answer::Maybe => "tentative",
             Answer::No => "declined",
+            Answer::NotYet => "needsAction",
         }
     }
 }
@@ -417,6 +420,43 @@ impl Session {
                 request = request.set("If-Match", etag);
             }
             request.send_json(changes).map_err(to_error)?;
+            Ok(())
+        })
+    }
+
+    /// Adds an event with no guests, returning it as Google made it.
+    pub fn insert_event(&self, calendar_id: &str, event: &Value) -> Result<Value, GoogleError> {
+        let url = format!("{CALENDAR}/calendars/{}/events", segment(calendar_id));
+        self.with_token(|token| {
+            self.agent
+                .request("POST", &url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .query("sendUpdates", "none")
+                .send_json(event)
+                .map_err(to_error)?
+                .into_json()
+                .map_err(|e| GoogleError::BadAnswer(e.to_string()))
+        })
+    }
+
+    /// Deletes an event, only if it's still as it was made (`etag`).
+    pub fn delete_event(
+        &self,
+        calendar_id: &str,
+        event_id: &str,
+        etag: &str,
+    ) -> Result<(), GoogleError> {
+        let url = event_url(calendar_id, event_id);
+        self.with_token(|token| {
+            let mut request = self
+                .agent
+                .request("DELETE", &url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .query("sendUpdates", "none");
+            if !etag.is_empty() {
+                request = request.set("If-Match", etag);
+            }
+            request.call().map_err(to_error)?;
             Ok(())
         })
     }

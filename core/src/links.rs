@@ -298,6 +298,7 @@ mod tests {
             answerable: false,
             organised_by_you: false,
             from_google: false,
+            repeats: false,
         }
     }
 
@@ -321,6 +322,7 @@ mod tests {
             answerable: false,
             organised_by_you: false,
             from_google: false,
+            repeats: false,
         };
         assert_eq!(find_shown_link(&event), None);
     }

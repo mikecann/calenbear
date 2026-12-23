@@ -173,6 +173,7 @@ pub(crate) fn to_calendar_event(
         answerable,
         organised_by_you: is_organisers_copy(email, google_calendar, calendar.owned, event),
         from_google: true,
+        repeats: event["recurringEventId"].is_string(),
     })
 }
 

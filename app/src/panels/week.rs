@@ -1,125 +1,736 @@
 //! The Week panel: seven days by the hour, all-day events along the top.
+//! What it shows and how it moves is here; `week_view` works a week out,
+//! `week_draw` draws it, and `grab` is what the pointer has hold of.
 
-use calenbear_core::{
-    find_week_start, layout_day, list_week_days, DaySpan, MergedEvent, Participation,
-};
-use chrono::{Datelike, Days, Local, NaiveDate, Timelike};
-use gpui_kit::prelude::FluentBuilder as _;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::time::Instant;
+
+use calenbear_core::{find_time, CalendarInfo, Swipe, SwipePhase, Swiped, SLOT_MINUTES};
+use chrono::{Datelike, Days, Local, NaiveDate, TimeZone, Timelike};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
+use crate::grab::{Dropped, Grab, Hand, Pressed};
+use crate::motion::{give, Closeness, Cue, Feel, FrameClock, Glide, Manner, Spot, Stage};
+use crate::panels::week_view::{find_monday, find_week_number, Bar, BoxKey, TimedBox, WeekView};
 use crate::panels::PanelActions;
+use crate::shell::ClearPick;
 use crate::store::CalendarStore;
-use crate::theme::{self, faded, lifted, solid, tinted};
-use crate::ui::{format_hour, format_time_range, measure, DateHeader};
+use crate::ui::{measure, DateHeader, TitleSlide};
 
+pub const GUTTER_WIDTH: f32 = 52.;
+pub const ALL_DAY_ROW_HEIGHT: f32 = 22.;
+/// How tall an hour is until it's pinched, and how far it can be.
 const HOUR_HEIGHT: f32 = 48.;
-const GUTTER_WIDTH: f32 = 52.;
-const ALL_DAY_ROW_HEIGHT: f32 = 22.;
-/// One line of text in an event box.
-const EVENT_LINE_HEIGHT: f32 = 15.;
-/// Narrower than this, an event's title stays on one line: wrapping would
-/// break its words.
-const MIN_WRAPPING_WIDTH: f32 = 64.;
-/// The shortest an event is drawn, so it's still readable and clickable.
-const MIN_EVENT_MINUTES: u32 = 20;
+const HOUR_HEIGHTS: std::ops::RangeInclusive<f32> = 34. ..=130.;
 /// The hour the week opens scrolled to.
 const MORNING_HOUR: f32 = 7.;
-/// Narrower day columns than this put the weekday above the date.
-const STACKED_HEADING_WIDTH: f32 = 84.;
-/// Narrower than this, the weekday is a single letter.
-const SINGLE_LETTER_WIDTH: f32 = 30.;
+/// How far down the panel now sits when it's gone to.
+const NOW_DOWN: f32 = 0.35;
+/// How far events off the panel's edge are pulled when dragged near it.
+const EDGE: f32 = 36.;
+/// Pixels a second the hours scroll at while something's held at the edge.
+const EDGE_SPEED: f32 = 480.;
+/// The furthest an event that won't move gives, in pixels.
+const MOST_GIVE: f32 = 26.;
+/// How much later days trail when the weeks slide past: a week's worth of
+/// a day's width, for each week a second it's going.
+const TRAIL: f64 = 0.05;
 
-/// How big an event's box is drawn, in pixels.
-#[derive(Clone, Copy)]
-struct BoxShape {
-    height: f32,
-    width: f32,
-    /// Whether it has the day to itself, nothing beside or over it.
-    is_full_width: bool,
+/// A new event waiting for its name.
+pub struct Naming {
+    /// The week and day it's on, and from and to minutes.
+    pub week: i64,
+    pub day: i64,
+    pub from: i64,
+    pub to: i64,
+    pub input: Entity<InputState>,
+    /// The calendars it can go on, and which it will.
+    pub calendars: Vec<CalendarInfo>,
+    pub chosen: usize,
+    _entered: Subscription,
+}
+
+impl Naming {
+    pub fn calendar(&self) -> Option<&CalendarInfo> {
+        self.calendars.get(self.chosen)
+    }
+
+    /// Its start and end in unix seconds.
+    pub fn find_span(&self) -> Option<(i64, i64)> {
+        find_slots(self.week, self.day, self.from, self.to)
+    }
+}
+
+/// From and to minutes on a day of a week, in unix seconds.
+pub fn find_slots(week: i64, day: i64, from: i64, to: i64) -> Option<(i64, i64)> {
+    let date = find_monday(week).checked_add_days(Days::new(u64::try_from(day).ok()?))?;
+    Some((find_time(date, from, &Local)?, find_time(date, to, &Local)?))
 }
 
 pub struct WeekPanel {
-    store: Entity<CalendarStore>,
-    week_start: NaiveDate,
-    days: Vec<DaySpan>,
-    hours_scroll: ScrollHandle,
+    pub(super) store: Entity<CalendarStore>,
+    /// The week shown, or being slid to, by number (`find_week_number`).
+    pub(super) week: i64,
+    /// Where between weeks the panel's looking, in weeks.
+    pub(super) camera: Glide,
+    /// The weeks in view, worked out.
+    pub(super) views: BTreeMap<i64, Rc<WeekView>>,
+    /// The calendars changed: work them out again.
+    is_stale: bool,
+    pub(super) boxes: Stage<BoxKey, Rc<TimedBox>>,
+    pub(super) bars: Stage<BoxKey, Rc<Bar>>,
+    pub(super) bars_height: Glide,
+    title: TitleSlide,
+    clock: FrameClock,
+    pub(super) hour_height: f32,
+    pub(super) hours_scroll: ScrollHandle,
+    /// Where the hours are being scrolled to, while they are.
+    scrolling: Option<Glide>,
     scrolled_to_morning: bool,
-    size: Size<Pixels>,
-    focus: FocusHandle,
+    /// The panel in the window.
+    pub(super) bounds: Bounds<Pixels>,
+    pub(super) grab: Grab<BoxKey>,
+    swipe: Swipe,
+    last_scroll_at: Instant,
+    pub(super) hovered: Option<BoxKey>,
+    pub(super) naming: Option<Naming>,
+    /// The box of an event just named, already on screen.
+    just_named: Option<String>,
+    /// The now line's time gives a nod when it's gone to.
+    pub(super) now_nod: Glide,
+    pub(super) focus: FocusHandle,
     _store_changed: Subscription,
 }
 
 impl WeekPanel {
     pub fn new(store: Entity<CalendarStore>, cx: &mut Context<Self>) -> Self {
-        let week_start = find_week_start(Local::now().date_naive());
-        let store_changed = cx.observe(&store, |_, _, cx| cx.notify());
+        let week = find_week_number(Local::now().date_naive());
+        let store_changed = cx.observe(&store, |panel, _, cx| {
+            panel.is_stale = true;
+            cx.notify();
+        });
+        let hour_height = store.read(cx).hour_height().unwrap_or(HOUR_HEIGHT);
         let mut panel = Self {
             store,
-            week_start,
-            days: list_week_days(week_start, &Local),
+            week,
+            camera: Glide::at_rest(week as f64),
+            views: BTreeMap::new(),
+            is_stale: true,
+            boxes: Stage::new(Closeness {
+                across: 0.002,
+                down: 0.3,
+            }),
+            bars: Stage::new(Closeness {
+                across: 0.002,
+                down: 0.01,
+            }),
+            bars_height: Glide::at_rest(0.),
+            title: TitleSlide::new(format_title(week)),
+            clock: FrameClock::default(),
+            hour_height: hour_height.clamp(*HOUR_HEIGHTS.start(), *HOUR_HEIGHTS.end()),
             hours_scroll: ScrollHandle::new(),
+            scrolling: None,
             scrolled_to_morning: false,
-            size: Size::default(),
+            bounds: Bounds::default(),
+            grab: Grab::Idle,
+            swipe: Swipe::default(),
+            last_scroll_at: Instant::now(),
+            hovered: None,
+            naming: None,
+            just_named: None,
+            now_nod: Glide::at_rest(0.),
             focus: cx.focus_handle(),
             _store_changed: store_changed,
         };
-        panel.want_week(cx);
+        panel.want_weeks(cx);
         panel
     }
 
-    fn want_week(&mut self, cx: &mut Context<Self>) {
-        let (starts_at, ends_at) = self.bounds();
+    /// Asks for the week shown and the ones either side, so a swipe finds
+    /// them already there.
+    fn want_weeks(&mut self, cx: &mut Context<Self>) {
+        let midnight = |week| calenbear_core::get_local_midnight(find_monday(week), &Local);
+        let (starts_at, ends_at) = (midnight(self.week - 1), midnight(self.week + 2));
         let viewer = cx.entity_id();
         self.store.update(cx, |store, cx| {
             store.want_dates(viewer, starts_at, ends_at, cx)
         });
     }
 
-    fn bounds(&self) -> (i64, i64) {
-        match (self.days.first(), self.days.last()) {
-            (Some(first), Some(last)) => (first.starts_at, last.ends_at),
-            _ => (0, 0),
-        }
+    pub fn show_week_of(&mut self, date: NaiveDate, cx: &mut Context<Self>) {
+        self.slide_to(find_week_number(date), cx);
     }
 
-    pub fn show_week_of(&mut self, date: NaiveDate, cx: &mut Context<Self>) {
-        let week_start = find_week_start(date);
-        if week_start == self.week_start {
+    /// Slides to a week. One far off comes in as if it were next door.
+    fn slide_to(&mut self, week: i64, cx: &mut Context<Self>) {
+        if week == self.week {
             return;
         }
-        self.week_start = week_start;
-        self.days = list_week_days(week_start, &Local);
-        self.want_week(cx);
+        let turn = (week - self.week).signum();
+        let away = week as f64 - self.camera.at();
+        if away.abs() > 2. {
+            self.camera
+                .hold(week as f64 - turn as f64, self.camera.speed());
+        }
+        self.finish_naming(false, cx);
+        self.grab.cancel();
+        self.week = week;
+        self.camera.aim(week as f64);
+        self.title.show(format_title(week), turn as f32);
+        self.want_weeks(cx);
         cx.notify();
     }
 
-    fn title(&self) -> String {
-        let first = self.week_start;
-        let last = first.checked_add_days(Days::new(6)).unwrap_or(first);
-        if first.month() == last.month() {
-            first.format("%B %Y").to_string()
-        } else if first.year() == last.year() {
-            format!("{} – {}", first.format("%b"), last.format("%b %Y"))
-        } else {
-            format!("{} – {}", first.format("%b %Y"), last.format("%b %Y"))
+    /// This week, scrolled to now, with a nod from the now line.
+    fn go_to_now(&mut self, cx: &mut Context<Self>) {
+        let now = Local::now();
+        self.show_week_of(now.date_naive(), cx);
+        let minute = f64::from(now.hour() * 60 + now.minute());
+        self.scroll_to_minute(minute, NOW_DOWN);
+        self.now_nod.hold(0., 130.);
+        cx.notify();
+    }
+
+    /// Brings what's at `starts_at` into view.
+    pub fn reveal(&mut self, starts_at: i64, all_day: bool, cx: &mut Context<Self>) {
+        let Some(at) = Local.timestamp_opt(starts_at, 0).single() else {
+            return;
+        };
+        self.show_week_of(at.date_naive(), cx);
+        let minute = f64::from(at.hour() * 60 + at.minute());
+        let top = minute as f32 / 60. * self.hour_height + f32::from(self.hours_scroll.offset().y);
+        let height = f32::from(self.hours_scroll.bounds().size.height);
+        if !all_day && (top < 8. || top > height - 60.) {
+            self.scroll_to_minute(minute, 0.3);
         }
+        cx.notify();
+    }
+
+    /// Scrolls the hours so `minute` is `down` (0 to 1) the panel.
+    fn scroll_to_minute(&mut self, minute: f64, down: f32) {
+        let height = f32::from(self.hours_scroll.bounds().size.height);
+        let most = (24. * self.hour_height - height).max(0.);
+        let to = (minute as f32 / 60. * self.hour_height - height * down).clamp(0., most);
+        let mut glide = Glide::at_rest(f64::from(-f32::from(self.hours_scroll.offset().y)));
+        glide.aim(f64::from(to));
+        self.scrolling = Some(glide);
+    }
+
+    /// The first and last week in view: two while sliding between them.
+    pub(super) fn list_weeks_in_view(&self) -> Vec<i64> {
+        let (first, last) = (self.camera.at().floor(), self.camera.at().ceil());
+        (first as i64..=last as i64).collect()
+    }
+
+    pub(super) fn day_width(&self) -> f32 {
+        ((f32::from(self.bounds.size.width) - GUTTER_WIDTH) / 7.).max(1.)
+    }
+
+    /// Where a day (from 0, Monday, or part of one) of `week` is across the
+    /// strip, in pixels. While weeks slide past, later days trail a little.
+    pub(super) fn find_across(&self, week: i64, day: f64) -> f32 {
+        let day = (week as f64 - self.camera.at()) * 7. + day;
+        let trail = TRAIL * self.camera.speed().clamp(-8., 8.);
+        let ahead = if trail > 0. { day } else { 7. - day };
+        let trailing = trail * ahead.clamp(0., 7.) / 7.;
+        ((day + trailing) * f64::from(self.day_width())) as f32
+    }
+
+    pub(super) fn find_down(&self, minute: f64) -> f32 {
+        minute as f32 / 60. * self.hour_height
+    }
+
+    /// Where the pointer is in the week.
+    pub(super) fn find_hand(&self, at: Point<Pixels>) -> Hand {
+        let hours = self.hours_scroll.bounds();
+        let across = f32::from(at.x - self.bounds.left()) - GUTTER_WIDTH;
+        let down = f32::from(at.y - hours.top() - self.hours_scroll.offset().y);
+        Hand {
+            x: f32::from(at.x),
+            y: f32::from(at.y),
+            day: ((across / self.day_width()).floor() as i64).clamp(0, 6),
+            minute: f64::from(down / self.hour_height * 60.),
+        }
+    }
+
+    pub(super) fn press(
+        &mut self,
+        what: Pressed<BoxKey>,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A press while naming keeps what's named, and is only that: what's
+        // under an event doesn't hear it too.
+        if self.naming.is_some() {
+            self.finish_naming(true, cx);
+            window.focus(&self.focus, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // Nothing's picked up while the week's still going past.
+        if (self.camera.at() - self.week as f64).abs() > 0.02 {
+            return;
+        }
+        self.scrolling = None;
+        self.grab.press(what, self.find_hand(event.position));
+        cx.notify();
+    }
+
+    fn find_timed(&self, key: &BoxKey) -> Option<Rc<TimedBox>> {
+        self.boxes.get(key).map(|actor| actor.item.clone())
+    }
+
+    /// Where the event in the hand would land: its new start and end.
+    pub(super) fn find_landing(&self) -> Option<(i64, i64)> {
+        let shown = &self.find_timed(self.grab.held()?)?.event.shown;
+        let span = (shown.starts_at, shown.ends_at);
+        Some(self.grab.find_landing(span).unwrap_or(span))
+    }
+
+    /// Follows the pointer with whatever it has hold of, scrolling when
+    /// it's by the edge. Whether it's scrolling.
+    fn follow_hand(&mut self, seconds: f64, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.grab.is_idle() {
+            return false;
+        }
+        let at = window.mouse_position();
+        let mut is_scrolling = false;
+        if self.grab.is_dragging() && self.grab.find_tug().is_none() {
+            let view = self.hours_scroll.bounds();
+            let push = if at.y < view.top() + px(EDGE) {
+                1.
+            } else if at.y > view.bottom() - px(EDGE) {
+                -1.
+            } else {
+                0.
+            };
+            let offset = self.hours_scroll.offset();
+            let least = f32::from(view.size.height) - 24. * self.hour_height;
+            let y = (f32::from(offset.y) + push * EDGE_SPEED * seconds as f32).clamp(least, 0.);
+            if push != 0. && y != f32::from(offset.y) {
+                self.hours_scroll.set_offset(point(offset.x, px(y)));
+                is_scrolling = true;
+            }
+        }
+        let hand = self.find_hand(at);
+        let mut why_fixed = None;
+        let is_new_drag = {
+            let (store, boxes) = (self.store.read(cx), &self.boxes);
+            let why = std::cell::RefCell::new(&mut why_fixed);
+            self.grab.follow(hand, |key| {
+                let reason = boxes
+                    .get(key)
+                    .and_then(|actor| store.find_why_fixed(&actor.item.event));
+                let is_fixed = reason.is_some();
+                **why.borrow_mut() = reason;
+                is_fixed
+            })
+        };
+        if let (true, Some(reason)) = (is_new_drag, why_fixed) {
+            self.store
+                .update(cx, |store, cx| store.show_notice(reason, None, cx));
+        }
+        if let Some((key, across, down)) = self.grab.find_tug() {
+            let (key, across, down) = (key.clone(), give(across, MOST_GIVE), give(down, MOST_GIVE));
+            if let Some(actor) = self.boxes.get_mut(&key) {
+                actor.pull.0.put(f64::from(across));
+                actor.pull.1.put(f64::from(down));
+            }
+        }
+        is_scrolling
+    }
+
+    /// The pointer lets go of whatever it has hold of.
+    pub(super) fn let_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grab.is_idle() {
+            return;
+        }
+        let landing = self.find_landing();
+        self.spring_back();
+        match self.grab.release() {
+            Dropped::Nothing => {}
+            Dropped::Clicked(key) => {
+                if let Some(timed) = self.find_timed(&key) {
+                    let from = self.find_box_bounds(&key);
+                    self.store.update(cx, |store, cx| {
+                        store.pick(Some(timed.event.clone()), from, cx)
+                    });
+                }
+            }
+            Dropped::ClickedEmpty => self.store.update(cx, |store, cx| store.clear_pick(cx)),
+            Dropped::Changed(key) => {
+                if let (Some(timed), Some(span)) = (self.find_timed(&key), landing) {
+                    self.store
+                        .update(cx, |store, cx| store.move_event(&timed.event, span, cx));
+                    self.is_stale = true;
+                }
+            }
+            Dropped::Covered { day, from, to } => self.start_naming(day, from, to, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Let go of somewhere the release wasn't heard: nothing's changed.
+    pub(super) fn lose_hold(&mut self) {
+        self.spring_back();
+        self.grab.cancel();
+        self.is_stale = true;
+    }
+
+    /// One pulled at springs back.
+    fn spring_back(&mut self) {
+        if let Some(key) = self.grab.find_tug().map(|(key, _, _)| key.clone()) {
+            if let Some(actor) = self.boxes.get_mut(&key) {
+                actor.pull.0.aim(0.);
+                actor.pull.1.aim(0.);
+            }
+        }
+    }
+
+    /// Where a box is in the window.
+    fn find_box_bounds(&self, key: &BoxKey) -> Option<Bounds<Pixels>> {
+        let actor = self.boxes.get(key)?;
+        let hours = self.hours_scroll.bounds();
+        let left =
+            self.bounds.left() + px(GUTTER_WIDTH + self.find_across(actor.scene, actor.left.at()));
+        let top = hours.top() + self.hours_scroll.offset().y + px(self.find_down(actor.top.at()));
+        let width = px(actor.width.at() as f32 * self.day_width());
+        let height = px(self.find_down(actor.height.at()));
+        // Only what's in view: a long one scrolled part off flies from
+        // what's showing of it.
+        let bounds = Bounds::new(point(left, top), size(width, height));
+        Some(bounds.intersect(&hours))
+    }
+
+    fn start_naming(
+        &mut self,
+        day: i64,
+        from: i64,
+        to: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let calendars = self.store.read(cx).list_calendars_to_add_to();
+        if calendars.is_empty() {
+            self.store.update(cx, |store, cx| {
+                store.show_notice(
+                    "Connect a Google account to add events here".into(),
+                    None,
+                    cx,
+                )
+            });
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("New event"));
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let entered = cx.subscribe_in(
+            &input,
+            window,
+            |panel, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    panel.finish_naming(true, cx);
+                    panel.focus.focus(window, cx);
+                }
+            },
+        );
+        self.naming = Some(Naming {
+            week: self.week,
+            day,
+            from,
+            to,
+            input,
+            calendars,
+            chosen: 0,
+            _entered: entered,
+        });
+    }
+
+    /// Done naming: adds the event when it's to be kept and has a name.
+    fn finish_naming(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let Some(naming) = self.naming.take() else {
+            return;
+        };
+        cx.notify();
+        let title = naming.input.read(cx).value().trim().to_string();
+        let (Some(calendar), Some(span)) = (naming.calendar(), naming.find_span()) else {
+            return;
+        };
+        if keep && !title.is_empty() {
+            self.just_named = self.store.update(cx, |store, cx| {
+                store.create_event(&title, span, &calendar.id, cx)
+            });
+        }
+    }
+
+    /// The new event goes on the next calendar along.
+    pub(super) fn choose_next_calendar(&mut self, cx: &mut Context<Self>) {
+        if let Some(naming) = &mut self.naming {
+            naming.chosen = (naming.chosen + 1) % naming.calendars.len().max(1);
+            cx.notify();
+        }
+    }
+
+    /// Escape: lets go of a drag or a new event, or else clears the pick.
+    fn back_out(&mut self, _: &ClearPick, window: &mut Window, cx: &mut Context<Self>) {
+        self.spring_back();
+        if self.naming.is_some() {
+            self.finish_naming(false, cx);
+            self.focus.focus(window, cx);
+        } else if self.grab.cancel() {
+            self.is_stale = true;
+        } else {
+            cx.propagate();
+        }
+        cx.notify();
+    }
+
+    /// Two fingers across turn the week, one a swipe. Anything else scrolls
+    /// the hours as usual.
+    pub(super) fn take_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        self.scrolling = None;
+        let ScrollDelta::Pixels(delta) = event.delta else {
+            return false;
+        };
+        if self.grab.is_dragging() || self.naming.is_some() {
+            return false;
+        }
+        let now = Instant::now();
+        let seconds = now
+            .saturating_duration_since(self.last_scroll_at)
+            .as_secs_f32();
+        self.last_scroll_at = now;
+        let phase = match event.touch_phase {
+            TouchPhase::Started => SwipePhase::Began,
+            TouchPhase::Ended => SwipePhase::Ended,
+            _ => SwipePhase::Moved,
+        };
+        let width = self.day_width() * 7.;
+        let swiped = self.swipe.take(
+            phase,
+            f32::from(delta.x),
+            f32::from(delta.y),
+            seconds,
+            width,
+        );
+        match swiped {
+            Swiped::Nothing => return false,
+            Swiped::Swallowed => return true,
+            Swiped::Pulled { by, speed } => {
+                self.hovered = None;
+                self.camera.hold(
+                    self.week as f64 + f64::from(by / width),
+                    f64::from(speed / width),
+                );
+            }
+            Swiped::LetGo { turn } => self.slide_to(self.week + i64::from(turn), cx),
+        }
+        cx.notify();
+        true
+    }
+
+    /// Pinching stretches the hours about the pointer.
+    pub(super) fn pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
+        self.scrolling = None;
+        let was = self.hour_height;
+        self.hour_height =
+            (was * (1. + event.delta)).clamp(*HOUR_HEIGHTS.start(), *HOUR_HEIGHTS.end());
+        let view = self.hours_scroll.bounds();
+        let offset = self.hours_scroll.offset();
+        let under = f32::from(event.position.y - view.top() - offset.y);
+        let y = f32::from(offset.y) + under * (1. - self.hour_height / was);
+        let least = (f32::from(view.size.height) - 24. * self.hour_height).min(0.);
+        self.hours_scroll
+            .set_offset(point(offset.x, px(y.clamp(least, 0.))));
+        if event.phase == TouchPhase::Ended {
+            let height = self.hour_height;
+            self.store
+                .update(cx, |store, _| store.set_hour_height(height));
+        }
+        cx.notify();
+    }
+
+    /// Works out the weeks in view, and sends every box to where it should
+    /// be.
+    fn arrange(&mut self, is_still: bool, cx: &App) {
+        let weeks = self.list_weeks_in_view();
+        let is_same = self.views.keys().copied().eq(weeks.iter().copied());
+        let held = self.grab.held().cloned();
+        if is_same && !self.is_stale && held.is_none() {
+            return;
+        }
+        let store = self.store.read(cx);
+        if self.is_stale {
+            self.views.clear();
+            self.is_stale = false;
+        }
+        self.views.retain(|week, _| weeks.contains(week));
+        for week in &weeks {
+            self.views
+                .entry(*week)
+                .or_insert_with(|| Rc::new(WeekView::build(store, *week)));
+        }
+        let landing = self.find_landing();
+        let find_manner = |box_id: &str, calendar_id: &str| {
+            if self.just_named.as_deref() == Some(box_id) {
+                Manner::There
+            } else if store.is_unfolding(calendar_id) {
+                Manner::Fold
+            } else {
+                Manner::Drop
+            }
+        };
+        let mut boxes = Vec::new();
+        let mut bars = Vec::new();
+        for (week, view) in &self.views {
+            boxes.extend(view.timed.iter().map(|(key, timed)| {
+                Cue {
+                    key: key.clone(),
+                    spot: landing
+                        .filter(|_| held.as_ref() == Some(key))
+                        .and_then(|landing| find_held_spot(*week, landing, timed.spot))
+                        .unwrap_or(timed.spot),
+                    scene: *week,
+                    manner: find_manner(&key.0, &timed.event.shown.calendar_id),
+                    item: timed.clone(),
+                }
+            }));
+            bars.extend(view.bars.iter().map(|(key, bar)| Cue {
+                key: key.clone(),
+                spot: bar.spot,
+                scene: *week,
+                manner: find_manner(&key.0, &bar.event.shown.calendar_id),
+                item: bar.clone(),
+            }));
+        }
+        let leave_as = |calendar_id: &str| {
+            if store.is_hidden(calendar_id) {
+                Manner::Fold
+            } else {
+                Manner::Drop
+            }
+        };
+        self.boxes.cue(boxes, &weeks, is_still, |timed| {
+            leave_as(&timed.event.shown.calendar_id)
+        });
+        self.bars.cue(bars, &weeks, is_still, |bar| {
+            leave_as(&bar.event.shown.calendar_id)
+        });
+        self.just_named = None;
+        let lanes = self.views.get(&self.week).map_or(0, |view| view.lanes);
+        let height = match lanes {
+            0 => 0.,
+            lanes => lanes as f64 * f64::from(ALL_DAY_ROW_HEIGHT) + 6.,
+        };
+        if self.bars_height.target() != height {
+            // The first time, it's just that tall.
+            if self.bars_height.target() == 0. && !self.scrolled_to_morning {
+                self.bars_height.put(height);
+            }
+            self.bars_height.aim(height);
+        }
+    }
+
+    /// Moves everything on by `seconds`. Whether anything's still moving.
+    fn step_motion(&mut self, seconds: f64, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        let is_picked = |id: &str| store.is_picked(id);
+        let asking = store.find_move_to_confirm();
+        let grabbed = match &self.grab {
+            Grab::Moving { key, .. } | Grab::Stretching { key, .. } | Grab::Tugging { key, .. } => {
+                Some(key)
+            }
+            _ => None,
+        };
+        let hovered = self.hovered.as_ref().filter(|_| !self.grab.is_dragging());
+        self.boxes.lift(|key, timed| {
+            let is_asked = asking.is_some_and(|m| m.copy_ids.contains(&timed.event.shown.id));
+            if grabbed == Some(key) || is_asked || is_picked(&timed.event.shown.id) {
+                1.
+            } else if hovered == Some(key) {
+                0.5
+            } else {
+                0.
+            }
+        });
+        self.bars.lift(|key, bar| {
+            if is_picked(&bar.event.shown.id) {
+                1.
+            } else if hovered == Some(key) {
+                0.5
+            } else {
+                0.
+            }
+        });
+        let held = self.grab.held();
+        let mut moving = store.is_sweeping() && !cx.reduce_motion();
+        moving |= self.boxes.step(seconds, |key| held == Some(key));
+        moving |= self.bars.step(seconds, |_| false);
+        moving |= self.bars_height.step(Feel::SMOOTH, seconds, 0.3);
+        moving |= self.now_nod.step(Feel::BOUNCY, seconds, 0.01);
+        if let Some(scrolling) = &mut self.scrolling {
+            let is_going = scrolling.step(Feel::SLIDE, seconds, 0.4);
+            self.hours_scroll
+                .set_offset(point(px(0.), px(-scrolling.at() as f32)));
+            if !is_going {
+                self.scrolling = None;
+            }
+            moving |= is_going;
+        }
+        moving
+    }
+
+    fn open_at_morning(&mut self) {
+        if !self.scrolled_to_morning && self.bounds.size.height > px(0.) {
+            self.scrolled_to_morning = true;
+            let down = MORNING_HOUR * self.hour_height - 8.;
+            self.hours_scroll.set_offset(point(px(0.), px(-down)));
+        }
+    }
+}
+
+/// Where an event held over its `landing` is drawn: the whole of its day's
+/// width, over what's there. `None` when that's not in `week`.
+fn find_held_spot(week: i64, landing: (i64, i64), laid_out: Spot) -> Option<Spot> {
+    let start = Local.timestamp_opt(landing.0, 0).single()?;
+    let day = i64::from(start.num_days_from_ce() - 1) - week * 7;
+    let top = f64::from(start.hour() * 60 + start.minute());
+    let minutes = ((landing.1 - landing.0) / 60).max(SLOT_MINUTES) as f64;
+    // Stretched, it keeps the place it has beside its neighbours.
+    let is_same_slot = laid_out.left.floor() as i64 == day && laid_out.top == top;
+    let (left, width) = if is_same_slot {
+        (laid_out.left, laid_out.width)
+    } else {
+        (day as f64, 1.)
+    };
+    (0..7).contains(&day).then_some(Spot {
+        left,
+        top,
+        width,
+        height: minutes.min(24. * 60. - top),
+    })
+}
+
+fn format_title(week: i64) -> String {
+    let first = find_monday(week);
+    let last = first.checked_add_days(Days::new(6)).unwrap_or(first);
+    if first.month() == last.month() {
+        first.format("%B %Y").to_string()
+    } else if first.year() == last.year() {
+        format!("{} – {}", first.format("%b"), last.format("%b %Y"))
+    } else {
+        format!("{} – {}", first.format("%b %Y"), last.format("%b %Y"))
     }
 }
 
 impl PanelActions for WeekPanel {
     fn step(&mut self, step: i32, cx: &mut Context<Self>) {
-        let date = match step {
-            0 => Local::now().date_naive(),
-            s if s < 0 => self
-                .week_start
-                .checked_sub_days(Days::new(7))
-                .unwrap_or(self.week_start),
-            _ => self
-                .week_start
-                .checked_add_days(Days::new(7))
-                .unwrap_or(self.week_start),
-        };
-        self.show_week_of(date, cx);
+        match step {
+            0 => self.go_to_now(cx),
+            step => self.slide_to(self.week + i64::from(step.signum()), cx),
+        }
     }
 }
 
@@ -130,61 +741,51 @@ impl Focusable for WeekPanel {
 }
 
 impl Render for WeekPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Closed and opened again: it shows its dates again.
         if !self.store.read(cx).is_viewing(cx.entity_id()) {
-            self.want_week(cx);
+            self.want_weeks(cx);
         }
-        let (starts_at, ends_at) = self.bounds();
-        let store = self.store.read(cx);
-        let visible = store.list_visible_between(starts_at, ends_at);
-        let is_reading = store.is_reading_between(starts_at, ends_at);
-        let failure = store
-            .find_failure_between(starts_at, ends_at)
-            .map(str::to_string);
-        if !self.scrolled_to_morning && self.size.height > px(0.) {
-            self.scrolled_to_morning = true;
-            self.hours_scroll
-                .set_offset(point(px(0.), px(-(MORNING_HOUR * HOUR_HEIGHT - 8.))));
+        self.open_at_morning();
+        let is_still = cx.reduce_motion();
+        // With Reduce Motion everything has long since arrived.
+        let seconds = if is_still {
+            60.
+        } else {
+            self.clock.tick(Instant::now())
+        };
+        let mut moving = self.follow_hand(seconds.min(0.1), window, cx);
+        if !matches!(self.swipe, Swipe::Across { .. }) {
+            moving |= self.camera.step(Feel::SLIDE, seconds, 0.0005);
         }
-        let day_width = (f32::from(self.size.width) - GUTTER_WIDTH) / 7.;
+        moving |= self.title.step(seconds);
+        self.arrange(is_still, cx);
+        moving |= self.step_motion(seconds, cx);
+        if moving {
+            window.request_animation_frame();
+        }
+
         let this = cx.entity().downgrade();
+        let is_reading = self
+            .views
+            .get(&self.week)
+            .is_some_and(|view| view.is_reading);
         let header = DateHeader {
-            title: self.title(),
+            title: &self.title,
             is_reading,
             period: "week",
         }
         .render(move |step, _, cx| {
             let _ = this.update(cx, |panel, cx| panel.step(step, cx));
         });
-        let body = match failure {
-            Some(message) => div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(solid(theme::MUTED))
-                .child(format!("Couldn't read this week: {message}"))
-                .into_any_element(),
-            None => {
-                let today = Local::now().date_naive();
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_headings(today, day_width))
-                    .children(self.render_all_day_row(&visible, cx))
-                    .child(self.render_hours(&visible, today, day_width, cx))
-                    .into_any_element()
-            }
-        };
+        let body = self.render_body(window, cx);
         let this = cx.entity().downgrade();
         crate::panels::panel_root(&self.focus, "week-panel")
-            .child(measure(move |size, cx| {
+            .on_action(cx.listener(Self::back_out))
+            .child(measure(move |bounds, cx| {
                 let _ = this.update(cx, |panel, cx| {
-                    if panel.size != size {
-                        panel.size = size;
+                    if panel.bounds != bounds {
+                        panel.bounds = bounds;
                         cx.notify();
                     }
                 });
@@ -194,341 +795,38 @@ impl Render for WeekPanel {
     }
 }
 
-impl WeekPanel {
-    /// "Mon 14" side by side, or stacked when the panel is too narrow for that.
-    fn render_headings(&self, today: NaiveDate, day_width: f32) -> impl IntoElement {
-        let is_stacked = day_width < STACKED_HEADING_WIDTH;
-        div()
-            .flex()
-            .flex_none()
-            .h(px(36.))
-            .border_b_1()
-            .border_color(solid(theme::LINE))
-            .child(div().w(px(GUTTER_WIDTH)).flex_none())
-            .children(self.days.iter().map(|day| {
-                let is_today = day.date == today;
-                let weekday = if day_width < SINGLE_LETTER_WIDTH {
-                    day.date.format("%a").to_string().chars().take(1).collect()
-                } else {
-                    day.date.format("%a").to_string()
-                };
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .when(is_stacked, |d| d.flex_col().text_xs().line_height(px(14.)))
-                    .items_center()
-                    .justify_center()
-                    .gap(px(if is_stacked { 1. } else { 6. }))
-                    .border_l_1()
-                    .border_color(solid(theme::LINE))
-                    .text_color(solid(if is_today { theme::TEXT } else { theme::MUTED }))
-                    .child(weekday)
-                    .child(
-                        div()
-                            .px(px(if is_stacked { 5. } else { 6. }))
-                            .py(px(if is_stacked { 0. } else { 1. }))
-                            .rounded(px(10.))
-                            .when(is_today, |d| {
-                                d.bg(solid(theme::ACCENT)).text_color(solid(0xFFFFFF))
-                            })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(day.date.day().to_string()),
-                    )
-            }))
+#[cfg(test)]
+mod tests {
+    use super::{find_held_spot, find_slots, find_week_number, format_title};
+    use crate::motion::Spot;
+    use chrono::NaiveDate;
+
+    fn find_week(y: i32, m: u32, d: u32) -> i64 {
+        find_week_number(NaiveDate::from_ymd_opt(y, m, d).unwrap())
     }
 
-    fn render_all_day_row(
-        &self,
-        visible: &[MergedEvent],
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let per_day: Vec<Vec<&MergedEvent>> = self
-            .days
-            .iter()
-            .map(|day| {
-                visible
-                    .iter()
-                    .filter(|e| {
-                        e.shown.all_day
-                            && e.shown.starts_at < day.ends_at
-                            && e.shown.ends_at > day.starts_at
-                    })
-                    .collect()
-            })
-            .collect();
-        let most = per_day.iter().map(Vec::len).max().unwrap_or(0);
-        if most == 0 {
-            return None;
-        }
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .h(px(most as f32 * ALL_DAY_ROW_HEIGHT + 6.))
-                .border_b_1()
-                .border_color(solid(theme::LINE))
-                .child(
-                    div()
-                        .w(px(GUTTER_WIDTH))
-                        .flex_none()
-                        .flex()
-                        .justify_end()
-                        .pr(px(8.))
-                        .pt(px(4.))
-                        .text_xs()
-                        .text_color(solid(theme::FAINT))
-                        .child("all day"),
-                )
-                .children(per_day.into_iter().map(|events| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .border_l_1()
-                        .border_color(solid(theme::LINE))
-                        .children(
-                            events
-                                .into_iter()
-                                .map(|event| self.render_all_day_chip(event, cx)),
-                        )
-                })),
-        )
+    #[test]
+    fn titles_name_the_months_a_week_covers() {
+        assert_eq!(format_title(find_week(2026, 12, 23)), "December 2026");
+        assert_eq!(format_title(find_week(2026, 12, 30)), "Dec 2026 – Jan 2027");
+        assert_eq!(format_title(find_week(2026, 10, 1)), "Sep – Oct 2026");
     }
 
-    fn render_all_day_chip(&self, event: &MergedEvent, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.store.read(cx);
-        let color = store.find_color(&event.shown.calendar_id);
-        let is_picked = store.is_picked(&event.shown.id);
-        let picked = event.clone();
-        let store = self.store.clone();
-        div()
-            .id(SharedString::from(format!("all-day-{}", event.shown.id)))
-            .h(px(ALL_DAY_ROW_HEIGHT - 2.))
-            .px(px(6.))
-            .flex()
-            .items_center()
-            .rounded(px(4.))
-            .bg(faded(color, if is_picked { 0x80 } else { 0x40 }))
-            .text_xs()
-            .text_color(lifted(color))
-            .cursor_pointer()
-            .on_click(move |_, _, cx| {
-                store.update(cx, |store, cx| store.pick(Some(picked.clone()), cx));
-            })
-            .child(div().truncate().child(event.shown.title.clone()))
-    }
-
-    fn render_hours(
-        &self,
-        visible: &[MergedEvent],
-        today: NaiveDate,
-        day_width: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let gutter = div()
-            .relative()
-            .w(px(GUTTER_WIDTH))
-            .flex_none()
-            .h_full()
-            .children((1..24).map(|hour| {
-                div()
-                    .absolute()
-                    .top(px(hour as f32 * HOUR_HEIGHT - 7.))
-                    .right(px(8.))
-                    .text_xs()
-                    .text_color(solid(theme::FAINT))
-                    .child(format_hour(hour))
-            }));
-        let columns: Vec<AnyElement> = self
-            .days
-            .iter()
-            .map(|day| {
-                self.render_day_column(visible, day, day.date == today, day_width, cx)
-                    .into_any_element()
-            })
-            .collect();
-        div()
-            .id("hours")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.hours_scroll)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .h(px(24. * HOUR_HEIGHT))
-                    .child(gutter)
-                    .children(columns),
-            )
-    }
-
-    fn render_day_column(
-        &self,
-        visible: &[MergedEvent],
-        day: &DaySpan,
-        is_today: bool,
-        day_width: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let timed: Vec<&MergedEvent> = visible.iter().filter(|e| !e.shown.all_day).collect();
-        let spans: Vec<(i64, i64)> = timed
-            .iter()
-            .map(|e| (e.shown.starts_at, e.shown.ends_at))
-            .collect();
-        let placed = layout_day(&spans, day, &Local, MIN_EVENT_MINUTES);
-        let hour_lines = (1..24).map(|hour| {
-            div()
-                .absolute()
-                .top(px(hour as f32 * HOUR_HEIGHT))
-                .left_0()
-                .right_0()
-                .h(px(1.))
-                .bg(solid(theme::HOUR_LINE))
-        });
-        let boxes: Vec<AnyElement> = placed
-            .into_iter()
-            .map(|p| {
-                let event = timed[p.index];
-                let top = p.start_minute as f32 / 60. * HOUR_HEIGHT;
-                let height = (p.end_minute - p.start_minute) as f32 / 60. * HOUR_HEIGHT;
-                let shape = BoxShape {
-                    height,
-                    width: p.width * day_width - 2.,
-                    is_full_width: p.width > 0.99,
-                };
-                // A frame in the window's colour keeps stacked boxes apart.
-                div()
-                    .absolute()
-                    .top(px(top))
-                    .h(px(height))
-                    .left(relative(p.left))
-                    .w(relative(p.width))
-                    .p(px(1.))
-                    .rounded(px(6.))
-                    .bg(solid(theme::WINDOW))
-                    .child(self.render_event_box(event, shape, cx))
-                    .into_any_element()
-            })
-            .collect();
-        let now_line = is_today.then(|| {
-            let now = Local::now();
-            let minutes = now.hour() as f32 * 60. + now.minute() as f32;
-            div()
-                .absolute()
-                .top(px(minutes / 60. * HOUR_HEIGHT - 1.))
-                .left_0()
-                .right_0()
-                .h(px(2.))
-                .bg(solid(theme::ACCENT))
-        });
-        div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .border_l_1()
-            .border_color(solid(theme::LINE))
-            .when(is_today, |c| c.bg(faded(0xFFFFFF, 0x05)))
-            .children(hour_lines)
-            .children(boxes)
-            .children(now_line)
-    }
-
-    fn render_event_box(
-        &self,
-        event: &MergedEvent,
-        shape: BoxShape,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let store = self.store.read(cx);
-        let color = store.find_color(&event.shown.calendar_id);
-        let is_picked = store.is_picked(&event.shown.id);
-        let is_unanswered = matches!(
-            event.participation,
-            Participation::Pending | Participation::Tentative
-        );
-        let is_done = event.shown.ends_at <= Local::now().timestamp();
-        let fill = match (is_picked, is_unanswered) {
-            (true, _) => 0x80,
-            (false, true) => 0x24,
-            (false, false) => 0x40,
+    #[test]
+    fn a_held_event_takes_its_days_width_and_a_stretched_one_keeps_its_own() {
+        let week = find_week(2026, 12, 23);
+        let laid_out = Spot {
+            left: 2.5,
+            top: 600.,
+            width: 0.5,
+            height: 60.,
         };
-        let other_calendars: Vec<u32> = event
-            .calendar_ids
-            .iter()
-            .skip(1)
-            .map(|id| store.find_color(id))
-            .collect();
-        // Titles wrap rather than shrinking to "Desi…", unless the box is
-        // too narrow for whole words. The time goes underneath when there's
-        // a line to spare, and a box sharing its hour gives that line to
-        // the title first.
-        let lines = ((shape.height - 6.) / EVENT_LINE_HEIGHT).floor().max(1.) as usize;
-        let wraps = shape.width >= MIN_WRAPPING_WIDTH;
-        let shows_time = lines >= 3 || (lines == 2 && (shape.is_full_width || !wraps));
-        let title_lines = if shows_time { lines - 1 } else { lines };
-        let title_row = div()
-            .flex()
-            .items_start()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .line_height(px(EVENT_LINE_HEIGHT))
-                    .map(|title| {
-                        if wraps && title_lines > 1 {
-                            title.line_clamp(title_lines)
-                        } else {
-                            title.truncate()
-                        }
-                    })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(event.shown.title.clone()),
-            )
-            .children(other_calendars.into_iter().map(|c| {
-                div()
-                    .mt(px(4.))
-                    .size(px(6.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(solid(c))
-            }));
-        let picked = event.clone();
-        let store = self.store.clone();
-        div()
-            .id(SharedString::from(format!("event-{}", event.shown.id)))
-            .size_full()
-            .overflow_hidden()
-            .rounded(px(5.))
-            .border_l(px(3.))
-            .border_color(solid(color))
-            .bg(tinted(color, fill))
-            .px(px(5.))
-            .py(px(2.))
-            .text_xs()
-            .text_color(lifted(color))
-            .cursor_pointer()
-            // Finished events fade, so what's left of the day stands out.
-            .when(is_done && !is_picked, |b| b.opacity(0.45))
-            .on_click(move |_, _, cx| {
-                store.update(cx, |store, cx| store.pick(Some(picked.clone()), cx));
-            })
-            .child(title_row)
-            .when(shows_time, |b| {
-                b.child(
-                    div()
-                        .opacity(0.8)
-                        .line_height(px(EVENT_LINE_HEIGHT))
-                        .truncate()
-                        .child(format_time_range(&event.shown)),
-                )
-            })
+        let moved = find_slots(week, 3, 660, 720).unwrap();
+        let spot = find_held_spot(week, moved, laid_out).unwrap();
+        assert_eq!((spot.left, spot.width, spot.top), (3., 1., 660.));
+        let stretched = find_slots(week, 2, 600, 690).unwrap();
+        let spot = find_held_spot(week, stretched, laid_out).unwrap();
+        assert_eq!((spot.left, spot.width, spot.height), (2.5, 0.5, 90.));
+        assert_eq!(find_held_spot(week + 1, moved, laid_out), None);
     }
 }

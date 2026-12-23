@@ -4,8 +4,11 @@
 
 pub mod details;
 pub mod month;
+mod sky;
 pub mod upcoming;
 pub mod week;
+mod week_draw;
+mod week_view;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::*;

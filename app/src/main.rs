@@ -7,13 +7,17 @@ mod demo;
 mod edit_form;
 mod editing;
 mod google_check;
+mod grab;
 mod guests_view;
 mod month_load;
+mod motion;
+mod moving;
 mod notes_check;
 mod notes_view;
 mod panels;
 mod settings;
 mod shell;
+mod shown_edits;
 mod sign_in;
 mod source;
 mod store;
@@ -26,12 +30,16 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 use crate::panels::PanelKind;
-use crate::shell::{ClearPick, GoToToday, NextPeriod, PreviousPeriod, Shell};
+use crate::shell::{ClearPick, GoToToday, NextPeriod, PreviousPeriod, Shell, UndoChange};
 
 actions!(
     calenbear,
     [Quit, NewWeek, NewMonth, NewUpcoming, ResetLayout]
 );
+
+/// Keys that are letters or move a text cursor work everywhere but in a
+/// text field.
+const NOT_TYPING: Option<&str> = Some("!Input");
 
 fn main() {
     if let Some(out) = std::env::var_os("CALENBEAR_NOTES_CHECK") {
@@ -50,6 +58,10 @@ fn main() {
         google_check::edit_test(std::path::Path::new(&out));
         return;
     }
+    if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_MOVE_TEST") {
+        google_check::move_test(std::path::Path::new(&out));
+        return;
+    }
     if let Some(out) = std::env::var_os("CALENBEAR_GOOGLE_CHECK") {
         google_check::check(std::path::Path::new(&out));
         return;
@@ -61,10 +73,11 @@ fn main() {
             gpui_kit::init(cx);
             use_calenbear_colours(cx);
             cx.bind_keys([
-                KeyBinding::new("left", PreviousPeriod, None),
-                KeyBinding::new("right", NextPeriod, None),
-                KeyBinding::new("t", GoToToday, None),
+                KeyBinding::new("left", PreviousPeriod, NOT_TYPING),
+                KeyBinding::new("right", NextPeriod, NOT_TYPING),
+                KeyBinding::new("t", GoToToday, NOT_TYPING),
                 KeyBinding::new("escape", ClearPick, None),
+                KeyBinding::new("cmd-z", UndoChange, NOT_TYPING),
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());

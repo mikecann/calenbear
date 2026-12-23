@@ -44,6 +44,12 @@ so it can move into Threadbear later.
   delete it afterwards: `CALENBEAR_GOOGLE_ANSWER_TEST` (with
   `_ANSWER_UID` and `_ANSWER=yes|maybe|no`) and `CALENBEAR_GOOGLE_EDIT_TEST`
   (with `_EDIT_UID`) write what happened, never the event's text.
+  `CALENBEAR_GOOGLE_MOVE_TEST` makes its own event three weeks out on each
+  account's main calendar, moves it, undoes that and deletes it, so it needs
+  nothing set up; `left_behind` must be 0.
+- Nothing that would email people is sent by a drag alone: moving an event
+  with guests, and undoing that, wait for a yes first (`moving.rs`), and
+  Google is asked again for guests just before saving.
 
 ## Layout
 - `core/`: plain Rust, no Apple frameworks: merging double invites
@@ -59,6 +65,21 @@ so it can move into Threadbear later.
   it once the kit has its own hook.
 - `app/`: the GPUI window. Lifecycles are explicit state types with their
   moves in one place (`access.rs`), not loose flags.
+
+## Motion
+- Everything that moves goes through `app/src/motion.rs`: springs (`Glide`)
+  stepped once a frame in `render`, and a `Stage` per panel that slides its
+  boxes to new places and lets ones that go leave. A panel works out its
+  layout only when the store or its size changes, then asks for another
+  frame only while something's still moving, so it costs nothing at rest.
+- With Reduce Motion each step is a minute long, so all of it has arrived.
+- Nothing pulses or loops. Text is laid out at the size its box is going to,
+  not the size it is on the way.
+- GPUI can't scale, turn or blur a div: move, resize, fade and shade.
+- What's in the hand in Week is `grab.rs`; what's shown before Google has it
+  is `shown_edits.rs`; a move on its way to Google is `moving.rs`.
+- Check it with real pointer and trackpad events on Tinker Desk, never on
+  Mike's Mac, on made-up data.
 
 ## Checks
 - `scripts/check.sh`: fmt, clippy (`-D warnings`) and tests. Prefix local

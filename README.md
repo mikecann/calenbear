@@ -21,7 +21,11 @@ My work's Google Workspace only shares free/busy outside the company, so in my p
 - An invite that went to two of your addresses shows once, and answering it answers both. A "busy" block from a free/busy share folds into the real meeting.
 - Meetings you've said no to everywhere are hidden.
 - Week, Month, Upcoming and Details are panels you can drag around, split or pull out into their own window, and it remembers where you put them.
-- ← and → move between weeks or months, T goes to today, Esc closes an event.
+- Drag one of your own events to move it, or its bottom edge to change how long it is. Drag over empty time to make a new one. If anyone else is invited it asks before emailing them, and there's an Undo.
+- Swipe between weeks with two fingers, and pinch to stretch the hours.
+- The hours down the side are the sky, with the sun where the time is now. It says how long you've got free, and Join fills up as a call gets close.
+- Option-click a calendar to see only that one.
+- ← and → move between weeks or months, T goes to today, Esc closes an event, ⌘Z undoes the last change.
 
 ![Calenbear with the Month panel dragged out under Week](docs/panels.png)
 

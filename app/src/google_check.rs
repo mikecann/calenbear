@@ -17,6 +17,7 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use calenbear_core::{get_local_midnight, list_visible_events};
@@ -25,7 +26,7 @@ use chrono::{Datelike, Local, Months};
 use serde_json::{json, Value};
 
 use crate::settings::Settings;
-use crate::source::{find_google_groups, load_clients, Source};
+use crate::source::{find_google_groups, load_clients, MacSource, MoveOutcome, Source};
 
 pub fn sign_in(out: &Path) {
     let report = match run_sign_in(out) {
@@ -419,4 +420,93 @@ fn run_edit_test() -> Value {
         "length_minutes": shown.map(|e| (e.ends_at - e.starts_at) / 60),
         "stale_save": mac.save_edit(&copy_id, &was, &stale),
     })
+}
+
+/// `CALENBEAR_GOOGLE_MOVE_TEST=<file>`: on each signed-in account's own main
+/// calendar, makes an event with no guests at 3 am three weeks from now,
+/// moves it as a drag does, checks a move from where it no longer is gets
+/// refused, moves it back as Undo does, and deletes it, reading Google again
+/// after each. Writes what happened, and whether any were left behind.
+pub fn move_test(out: &Path) {
+    let settings = Settings::load();
+    let report = match Source::from_env(&settings.google_accounts) {
+        Source::Mac(mac) => settings
+            .google_accounts
+            .iter()
+            .map(|email| match run_move_test(&mac, email) {
+                Ok(report) => report,
+                Err(error) => json!({ "error": error }),
+            })
+            .collect(),
+        Source::Demo => json!({ "error": "demo data" }),
+    };
+    let _ = std::fs::write(out, report.to_string());
+}
+
+fn run_move_test(mac: &Arc<MacSource>, email: &str) -> Result<Value, String> {
+    let source = Source::Mac(mac.clone());
+    let calendar = source
+        .list_calendars(has_store_access())?
+        .calendars
+        .into_iter()
+        // A main calendar's Google id is the address.
+        .find(|c| c.owned && c.id.starts_with("google|") && c.id.ends_with(&format!("|{email}")))
+        .ok_or("no main calendar of yours")?;
+    let starts_at = Local::now()
+        .date_naive()
+        .checked_add_days(chrono::Days::new(21))
+        .map(|date| get_local_midnight(date, &Local) + 3 * 3600)
+        .ok_or("no such date")?;
+    let span = (starts_at, starts_at + 1800);
+    let moved = (starts_at + 5400, starts_at + 7200);
+    // A quick undo of making it.
+    let first = mac.create_event(&calendar, "Calenbear test, being deleted", span)?;
+    let undone = mac.delete_created(&first);
+    let made = mac.create_event(&calendar, "Calenbear test, being deleted", span)?;
+    let id = made.event.id.clone();
+    let read = || {
+        mac.read_for_editing(&id)
+            .map(|read| (read.draft.starts_at, read.draft.ends_at))
+    };
+    let try_move = |was, now| match mac.move_event(&id, was, now, false) {
+        MoveOutcome::Saved => json!("saved"),
+        MoveOutcome::HasGuests => json!("has guests"),
+        MoveOutcome::Failed(reason) => json!({ "failed": reason }),
+    };
+    let is_made = read() == Ok(span);
+    let moving = try_move(span, moved);
+    let is_moved = read() == Ok(moved);
+    let stale_move = try_move(span, moved);
+    let moving_back = try_move(moved, span);
+    let is_back = read() == Ok(span);
+    // It's changed since it was made, so the undo of making it won't do.
+    let stale_delete = mac.delete_created(&made);
+    let deleted = match (&stale_delete, mac.read_for_editing(&id)) {
+        (Ok(()), _) => Ok(()),
+        (_, Ok(now)) => mac.delete_created(&made.as_read(&now)),
+        (_, Err(error)) => Err(error),
+    };
+    let left = source
+        .list_events(
+            starts_at - 3600,
+            starts_at + 6 * 3600,
+            &Default::default(),
+            false,
+        )?
+        .events
+        .iter()
+        .filter(|e| e.id == id || e.id == first.event.id)
+        .count();
+    Ok(json!({
+        "made_then_undone": undone,
+        "made": is_made,
+        "move": moving,
+        "is_moved": is_moved,
+        "move_from_an_old_place": stale_move,
+        "undo": moving_back,
+        "is_back": is_back,
+        "delete_after_changes": stale_delete,
+        "deleted": deleted,
+        "left_behind": left,
+    }))
 }

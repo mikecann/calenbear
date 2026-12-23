@@ -6,7 +6,7 @@ use calenbear_core::{notes_to_text, EventDraft};
 use chrono::TimeZone;
 use serde_json::{json, Map, Value};
 
-use crate::api::rfc3339;
+use crate::api::{rfc3339, GoogleError};
 use crate::convert::read_time;
 
 /// An event as read for editing: what the form starts from, and what's
@@ -18,7 +18,7 @@ pub struct EditableEvent {
     pub has_guests: bool,
     /// Google's version of it when read: saving fails if it has changed
     /// since, rather than undoing someone else's change.
-    etag: String,
+    pub(crate) etag: String,
     /// The zones its start and end were made in (a flight's can differ),
     /// kept so a repeating event's times don't drift when one occurrence is
     /// moved.
@@ -106,6 +106,19 @@ pub(crate) fn to_changes<Tz: TimeZone>(
     (!changes.is_empty()).then_some(Value::Object(changes))
 }
 
+/// A new event with a title and times, and nothing else.
+pub(crate) fn to_new_event(
+    title: &str,
+    starts_at: i64,
+    ends_at: i64,
+) -> Result<Value, GoogleError> {
+    Ok(json!({
+        "summary": title.trim(),
+        "start": { "dateTime": rfc3339(starts_at)? },
+        "end": { "dateTime": rfc3339(ends_at)? },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +182,18 @@ mod tests {
                 "start": {"dateTime": "2026-12-17T08:30:00Z", "timeZone": "Australia/Perth"},
                 "end": {"dateTime": "2026-12-17T09:30:00Z", "timeZone": "Australia/Perth"},
             }))
+        );
+    }
+
+    #[test]
+    fn a_new_event_has_a_title_and_times() {
+        assert_eq!(
+            to_new_event(" Squash ", 1_797_580_800, 1_797_584_400).unwrap(),
+            json!({
+                "summary": "Squash",
+                "start": {"dateTime": "2026-12-18T08:00:00Z"},
+                "end": {"dateTime": "2026-12-18T09:00:00Z"},
+            })
         );
     }
 

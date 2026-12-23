@@ -322,6 +322,7 @@ mod tests {
             answerable: false,
             organised_by_you: false,
             from_google: false,
+            repeats: false,
         }
     }
 

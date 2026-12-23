@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use calenbear_core::{AccountKind, CalendarEvent, CalendarInfo, EventDraft};
 use calenbear_google::{
-    Answer, ClientFile, ClientFileProblem, EditableEvent, GoogleAccount, GoogleError,
+    Answer, ClientFile, ClientFileProblem, CreatedEvent, EditableEvent, GoogleAccount, GoogleError,
 };
 
 use crate::demo;
@@ -88,6 +88,15 @@ impl AnswerOutcome {
             self.failed.len()
         ))
     }
+}
+
+/// How moving an event went.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MoveOutcome {
+    Saved,
+    /// Not sent: it has guests who'd be emailed.
+    HasGuests,
+    Failed(String),
 }
 
 #[derive(Default)]
@@ -480,6 +489,56 @@ impl MacSource {
     pub fn read_for_editing(&self, copy_id: &str) -> Result<EditableEvent, String> {
         self.find_account(copy_id)?
             .read_for_editing(copy_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Moves the copy `copy_id` from `was` to `now` (start and end), if
+    /// it's still at `was` in Google. When it turns out to have guests, who
+    /// Google would email, it's left alone unless `may_email`.
+    pub fn move_event(
+        &self,
+        copy_id: &str,
+        was: (i64, i64),
+        now: (i64, i64),
+        may_email: bool,
+    ) -> MoveOutcome {
+        let read = match self.read_for_editing(copy_id) {
+            Ok(read) => read,
+            Err(reason) => return MoveOutcome::Failed(reason),
+        };
+        if (read.draft.starts_at, read.draft.ends_at) != was {
+            return MoveOutcome::Failed("someone moved it in Google first".into());
+        }
+        if read.has_guests && !may_email {
+            return MoveOutcome::HasGuests;
+        }
+        let draft = EventDraft {
+            starts_at: now.0,
+            ends_at: now.1,
+            ..read.draft.clone()
+        };
+        match self.save_edit(copy_id, &read, &draft) {
+            Ok(()) => MoveOutcome::Saved,
+            Err(reason) => MoveOutcome::Failed(reason),
+        }
+    }
+
+    /// Adds an event to `calendar`, a Google one of yours.
+    pub fn create_event(
+        &self,
+        calendar: &CalendarInfo,
+        title: &str,
+        span: (i64, i64),
+    ) -> Result<CreatedEvent, String> {
+        self.find_account(&calendar.id)?
+            .create_event(calendar, title, span.0, span.1)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Takes back an event just made here.
+    pub fn delete_created(&self, created: &CreatedEvent) -> Result<(), String> {
+        self.find_account(&created.event.id)?
+            .delete_created(created)
             .map_err(|e| e.to_string())
     }
 

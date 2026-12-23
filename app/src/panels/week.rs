@@ -764,12 +764,19 @@ fn find_held_spot(
         let day = laid_out_day + day - from_day;
         let (end_day, end) = find_place(landing.1)?;
         // Nothing of it, when it now ends before this day does begin.
+        let gone = Spot {
+            height: 0.,
+            ..laid_out
+        };
+        if !(0..7).contains(&day) {
+            return Some(gone);
+        }
         let height = match end_day.cmp(&day) {
             Ordering::Greater => 24. * 60.,
             Ordering::Equal => end,
             Ordering::Less => 0.,
         };
-        return (0..7).contains(&day).then_some(Spot {
+        return Some(Spot {
             left: day as f64 + laid_out.left.fract(),
             height,
             ..laid_out
@@ -928,5 +935,8 @@ mod tests {
         let earlier = (was.0 - 7200, was.1 - 7200);
         let spot = find_held_spot(week, was, earlier, rest).unwrap();
         assert_eq!((spot.left, spot.height), (0., 0.));
+        // On to the week after.
+        let later = (was.0 + 7 * 24 * 3600, was.1 + 7 * 24 * 3600);
+        assert_eq!(find_held_spot(week, was, later, rest).unwrap().height, 0.);
     }
 }

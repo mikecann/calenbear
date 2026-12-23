@@ -80,7 +80,6 @@ pub fn stretch_span<Tz: TimeZone>(span: (i64, i64), minutes: f64, zone: &Tz) -> 
     if minutes.abs() < SLOT_MINUTES as f64 / 2. {
         return None;
     }
-    let start = zone.timestamp_opt(span.0, 0).earliest()?.naive_local();
     // By the clock on the day it ends, which needn't be the day it starts.
     // Ending at midnight is the end of the day before.
     let last = zone.timestamp_opt(span.1 - 1, 0).earliest()?.naive_local();
@@ -90,13 +89,11 @@ pub fn stretch_span<Tz: TimeZone>(span: (i64, i64), minutes: f64, zone: &Tz) -> 
     } else {
         DAY_MINUTES
     };
-    let least = if start.date() == last.date() {
-        i64::from(start.hour() * 60 + start.minute()) + SLOT_MINUTES
-    } else {
-        SLOT_MINUTES
-    };
-    let now = snap_minute(was as f64 + minutes).clamp(least.min(DAY_MINUTES), DAY_MINUTES);
+    let now = snap_minute(was as f64 + minutes).clamp(SLOT_MINUTES, DAY_MINUTES);
     let ends_at = find_time_near(last.date(), now, zone, span.1 + (now - was) * 60)?;
+    // In real time, as the clock can go through its start twice.
+    let least = (span.0 + SLOT_MINUTES * 60).min(find_time(last.date(), DAY_MINUTES, zone)?);
+    let ends_at = ends_at.max(least);
     // Never the other way from the pull: an event shorter than a slot has
     // no less to go to.
     let is_this_way = (ends_at > span.1) == (minutes > 0.);
@@ -401,6 +398,17 @@ mod tests {
         assert_eq!(
             stretch_span(twice, -15., &New_York),
             Some((twice.0, twice.1 - 900))
+        );
+        // Starting late in it the first time round, ending early the second.
+        let over = (time(11, 1, 1, 45), time(11, 1, 1, 15) + 3600);
+        assert_eq!(over.1 - over.0, 1800);
+        assert_eq!(
+            stretch_span(over, 15., &New_York),
+            Some((over.0, over.1 + 900))
+        );
+        assert_eq!(
+            stretch_span(over, -60., &New_York),
+            Some((over.0, over.0 + 900))
         );
     }
 

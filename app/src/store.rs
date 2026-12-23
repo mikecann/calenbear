@@ -124,6 +124,8 @@ struct Sweep {
     began: Instant,
 }
 
+const CHANGED_IN_HAND: &str = "It changed in Google meanwhile, so it's been left alone";
+
 pub struct CalendarStore {
     source: Source,
     access: Access,
@@ -385,6 +387,7 @@ impl CalendarStore {
                         generation,
                         &read.events,
                         (starts_at, ends_at),
+                        &read.unread_calendar_ids,
                         Instant::now(),
                     );
                     for event in &settled {
@@ -980,6 +983,12 @@ impl CalendarStore {
             .map(|event| self.edits.apply(event))
     }
 
+    /// Whether the copy `copy_id` is shown at `span`.
+    fn is_at(&self, copy_id: &str, span: (i64, i64)) -> bool {
+        self.find_copy(copy_id)
+            .is_some_and(|copy| (copy.starts_at, copy.ends_at) == span)
+    }
+
     /// The copy `copy_id` from the months read, as it was read.
     fn find_read_copy(&self, copy_id: &str) -> Option<&CalendarEvent> {
         self.months
@@ -1105,24 +1114,28 @@ impl CalendarStore {
         let Some(copy_id) = event.editable_id.clone() else {
             return;
         };
-        let shown = self.find_copy(&copy_id);
-        if shown.is_none_or(|copy| (copy.starts_at, copy.ends_at) != from) {
-            let text = "It changed while you had hold of it, so it's been left alone";
-            self.show_notice(text.into(), None, cx);
-            cx.notify();
+        if !self.is_at(&copy_id, from) {
+            self.show_notice(CHANGED_IN_HAND.into(), None, cx);
             return;
         }
         if self.find_why_fixed(event).is_some() {
             return;
         }
         // One question at a time: the last one unanswered is a no. So it
-        // moves from where it was before that, not from where it's shown.
-        self.put_back_moves(cx);
+        // moves from where it was before that, not from where it's shown:
+        // unless someone's moved it from there since it was asked about.
         let was = self
-            .find_copy(&copy_id)
-            .map_or((event.shown.starts_at, event.shown.ends_at), |copy| {
-                (copy.starts_at, copy.ends_at)
-            });
+            .moves
+            .iter()
+            .filter(|(_, moving)| matches!(moving, Moving::Asking(_)))
+            .map(|(_, moving)| moving.what())
+            .find(|what| what.copy_ids.contains(&copy_id))
+            .map_or(from, |what| what.was);
+        self.put_back_moves(cx);
+        if !self.is_at(&copy_id, was) {
+            self.show_notice(CHANGED_IN_HAND.into(), None, cx);
+            return;
+        }
         if span == was {
             return;
         }

@@ -162,6 +162,10 @@ impl Swipe {
     const FAR_ENOUGH: f32 = 0.3;
     /// Pixels a second at which a short flick turns it too.
     const FAST_ENOUGH: f32 = 450.;
+    /// The last this many seconds, roughly, are what a flick's speed is.
+    const SPEED_OVER: f32 = 0.04;
+    /// Held still this long (in seconds) before it's let go, it's no flick.
+    const HELD_STILL: f32 = 0.1;
 
     /// Takes one scroll event: how far the content moves across and down
     /// (GPUI's delta: negative across is towards the next week), `seconds`
@@ -228,8 +232,9 @@ impl Swipe {
                 if phase == SwipePhase::Ended {
                     *self = Swipe::Spent;
                     let far = pulled / width.max(1.);
-                    let flicked =
-                        speed.abs() > Self::FAST_ENOUGH && speed.signum() == pulled.signum();
+                    let flicked = seconds < Self::HELD_STILL
+                        && speed.abs() > Self::FAST_ENOUGH
+                        && speed.signum() == pulled.signum();
                     let turn = if far.abs() > Self::FAR_ENOUGH || flicked {
                         pulled.signum() as i32
                     } else {
@@ -238,9 +243,11 @@ impl Swipe {
                     return Swiped::LetGo { turn };
                 }
                 let pulled = (pulled - across).clamp(-width, width);
-                // Smoothed: one event's speed is mostly noise.
-                let now = -across / seconds.clamp(0.001, 0.1);
-                let speed = speed * 0.6 + now * 0.4;
+                // Each counts for the time it took: two that come together,
+                // one held up behind the other, aren't a fast flick.
+                let seconds = seconds.max(0.0001);
+                let kept = (-seconds / Self::SPEED_OVER).exp();
+                let speed = speed * kept - across / seconds * (1. - kept);
                 *self = Swipe::Across { pulled, speed };
                 Swiped::Pulled { by: pulled, speed }
             }
@@ -450,6 +457,28 @@ mod tests {
     fn a_small_slow_swipe_springs_back() {
         let (seen, _) = swipe(&[(-1.5, 0.); 20]);
         assert_eq!(seen.last(), Some(&Swiped::LetGo { turn: 0 }));
+    }
+
+    #[test]
+    fn a_small_nudge_springs_back_even_when_its_events_bunch_up() {
+        let mut swipe = Swipe::default();
+        swipe.take(SwipePhase::Began, 0., 0., 1., 700.);
+        for seconds in [0.016, 0.03, 0.001, 0.031, 0.001, 0.016] {
+            swipe.take(SwipePhase::Moved, -6., 0., seconds, 700.);
+        }
+        let end = swipe.take(SwipePhase::Ended, 0., 0., 0.001, 700.);
+        assert_eq!(end, Swiped::LetGo { turn: 0 });
+    }
+
+    #[test]
+    fn a_quick_pull_held_still_isnt_a_flick() {
+        let mut swipe = Swipe::default();
+        swipe.take(SwipePhase::Began, 0., 0., 1., 700.);
+        for _ in 0..6 {
+            swipe.take(SwipePhase::Moved, -20., 0., 0.016, 700.);
+        }
+        let end = swipe.take(SwipePhase::Ended, 0., 0., 0.4, 700.);
+        assert_eq!(end, Swiped::LetGo { turn: 0 });
     }
 
     #[test]

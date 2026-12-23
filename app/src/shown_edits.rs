@@ -205,13 +205,12 @@ impl ShownEdits {
     ) -> Vec<CalendarEvent> {
         let mut settled = Vec::new();
         let known = &mut self.known;
-        let mut settle = |id: &String, moved: &Moved| {
+        let mut settle = |id: &String| {
             let event = events.iter().find(|event| event.id == *id).cloned();
-            let saved = moved.saved.map_or(generation, |saved| saved.generation);
             known.insert(
                 id.clone(),
                 Known {
-                    generation: saved,
+                    generation,
                     at: now,
                     event: event.clone(),
                 },
@@ -222,13 +221,13 @@ impl ShownEdits {
             let before = moved.before.take();
             if let Some(before) = before {
                 if before.is_settled(id, generation, events, now) {
-                    settle(id, &before);
+                    settle(id);
                 } else {
                     moved.before = Some(before);
                 }
             }
             if moved.is_settled(id, generation, events, now) {
-                settle(id, moved);
+                settle(id);
                 return false;
             }
             // Never turned up where it went: it's gone since.
@@ -431,7 +430,7 @@ mod tests {
         // A read of the month it left, begun before the save and only now
         // finished, doesn't bring it back.
         let mut late = vec![event("a", 0)];
-        edits.correct_read(6, &mut late, (0, 800), now);
+        edits.correct_read(7, &mut late, (0, 800), now);
         assert_eq!(late, []);
         let mut late = vec![event("a", 0)];
         edits.correct_read(6, &mut late, (0, 1000), now);

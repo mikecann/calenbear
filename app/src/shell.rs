@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use calenbear_core::CalendarInfo;
 use calenbear_google::ClientFileProblem;
+use calenbear_google::UNLISTED_GUESTS;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use threadbear_dock::{
@@ -18,7 +19,7 @@ use threadbear_dock::{
 
 use crate::access::Access;
 use crate::motion::{ease_in_out, ease_out, progress, Feel, FrameClock, Glide};
-use crate::moving::{Guests, Move};
+use crate::moving::Move;
 use crate::panels::{PanelKind, PanelView};
 use crate::settings::find_settings_folder;
 use crate::sign_in::GoogleSignIn;
@@ -55,14 +56,15 @@ struct Flight {
 #[derive(Clone)]
 enum Card {
     Notice(Notice),
-    Ask(Move),
+    /// The move asked about, by its number.
+    Ask(u64, Move),
 }
 
 impl Card {
     fn is_same(&self, other: &Card) -> bool {
         match (self, other) {
             (Card::Notice(a), Card::Notice(b)) => a.id == b.id,
-            (Card::Ask(a), Card::Ask(b)) => a == b,
+            (Card::Ask(a, _), Card::Ask(b, _)) => a == b,
             _ => false,
         }
     }
@@ -251,7 +253,7 @@ impl Shell {
     /// Escape: puts back a move still waiting for a yes, or clears the pick.
     fn back_out(&mut self, _: &ClearPick, _: &mut Window, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| {
-            if !store.put_back_move(cx) {
+            if !store.put_back_moves(cx) {
                 store.clear_pick(cx);
             }
         });
@@ -300,8 +302,7 @@ impl Shell {
         // A question comes before anything there is to say.
         let next = store
             .find_move_to_confirm()
-            .cloned()
-            .map(Card::Ask)
+            .map(|(number, what)| Card::Ask(number, what.clone()))
             .or_else(|| store.notice().cloned().map(Card::Notice));
         match next {
             Some(next) => {
@@ -423,7 +424,11 @@ impl Render for Shell {
             )
             .on_action(cx.listener(Self::back_out))
             .on_action(cx.listener(|this, _: &UndoChange, _, cx| {
-                this.store.update(cx, |store, cx| store.undo(cx));
+                this.store.update(cx, |store, cx| {
+                    if let Some(id) = store.notice().map(|notice| notice.id) {
+                        store.undo(id, cx);
+                    }
+                });
             }))
             .relative()
             .flex()
@@ -504,15 +509,16 @@ impl Shell {
         };
         let (text, buttons) = match card {
             Card::Notice(notice) => {
-                let store = self.store.clone();
+                let (store, id) = (self.store.clone(), notice.id);
                 let undo = notice.undo.as_ref().map(|_| {
                     button("undo", "Undo", false).on_click(move |_, _, cx| {
-                        store.update(cx, |store, cx| store.undo(cx));
+                        store.update(cx, |store, cx| store.undo(id, cx));
                     })
                 });
                 (notice.text.clone(), undo.into_iter().collect::<Vec<_>>())
             }
-            Card::Ask(what) => {
+            Card::Ask(number, what) => {
+                let number = *number;
                 let (yes, no) = if what.is_undo {
                     ("Put it back", "Leave it")
                 } else if what.is_stretch() {
@@ -523,12 +529,10 @@ impl Shell {
                 let (confirm, put_back) = (self.store.clone(), self.store.clone());
                 let buttons = vec![
                     button("move-no", no, false).on_click(move |_, _, cx| {
-                        put_back.update(cx, |store, cx| {
-                            store.put_back_move(cx);
-                        });
+                        put_back.update(cx, |store, cx| store.put_back_move(number, cx));
                     }),
                     button("move-yes", yes, true).on_click(move |_, _, cx| {
-                        confirm.update(cx, |store, cx| store.confirm_move(cx));
+                        confirm.update(cx, |store, cx| store.confirm_move(number, cx));
                     }),
                 ];
                 (describe_question(what), buttons)
@@ -568,11 +572,10 @@ impl Shell {
 
 /// What to ask before a change that emails people.
 fn describe_question(what: &Move) -> String {
-    let people = match what.guests {
-        Guests::Nobody => "nobody".to_string(),
-        Guests::People(1) => "its guest".to_string(),
-        Guests::People(count) => format!("{count} guests"),
-        Guests::Some => "its guests".to_string(),
+    let people = match what.guests.as_slice() {
+        guests if guests.iter().any(|g| g == UNLISTED_GUESTS) => "its guests".to_string(),
+        [_] => "its guest".to_string(),
+        guests => format!("{} guests", guests.len()),
     };
     let title = &what.title;
     let this_one = if what.repeats { "just this " } else { "" };

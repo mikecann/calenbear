@@ -393,7 +393,7 @@ fn run_edit_test() -> Value {
         Ok(was) => was,
         Err(error) => return json!({ "editable": true, "read": error }),
     };
-    if was.has_guests {
+    if was.has_guests() {
         return json!({ "error": "it has guests, who'd be emailed: use an event with none" });
     }
     let edited = calenbear_core::EventDraft {
@@ -412,7 +412,7 @@ fn run_edit_test() -> Value {
     };
     json!({
         "editable": true,
-        "has_guests": was.has_guests,
+        "has_guests": was.has_guests(),
         "saved": saved,
         "title_marked": shown.is_some_and(|e| e.title.ends_with(MARK)),
         "place_set": shown.is_some_and(|e| e.location.as_deref() == Some("Calenbear test place")),
@@ -468,9 +468,9 @@ fn run_move_test(mac: &Arc<MacSource>, email: &str) -> Result<Value, String> {
         mac.read_for_editing(&id)
             .map(|read| (read.draft.starts_at, read.draft.ends_at))
     };
-    let try_move = |was, now| match mac.move_event(&id, was, now, false) {
+    let try_move = |was, now| match mac.move_event(&id, was, now, &[]) {
         MoveOutcome::Saved => json!("saved"),
-        MoveOutcome::HasGuests => json!("has guests"),
+        MoveOutcome::HasGuests(_) => json!("has guests"),
         MoveOutcome::Failed(reason) => json!({ "failed": reason }),
     };
     let is_made = read() == Ok(span);

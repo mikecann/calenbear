@@ -58,19 +58,34 @@ pub fn move_span<Tz: TimeZone>(
 }
 
 /// The start and end of an event whose bottom edge was pulled `minutes`
-/// down: ending on a slot, at least one slot long, and by midnight. `None`
+/// down: ending on a slot, at least one slot long, and by the
+/// midnight after it ends now. `None`
 /// when that's as long as it already is.
 pub fn stretch_span<Tz: TimeZone>(span: (i64, i64), minutes: f64, zone: &Tz) -> Option<(i64, i64)> {
-    let start = zone.timestamp_opt(span.0, 0).earliest()?.naive_local();
-    let from = i64::from(start.hour() * 60 + start.minute());
-    let was = from + (span.1 - span.0) / 60;
-    let now = snap_minute(was as f64 + minutes);
-    if minutes.abs() < SLOT_MINUTES as f64 / 2. || now == was {
+    if minutes.abs() < SLOT_MINUTES as f64 / 2. {
         return None;
     }
-    let now = now.clamp(from + SLOT_MINUTES, DAY_MINUTES.max(from + SLOT_MINUTES));
-    let ends_at = find_time(start.date(), now, zone)?;
-    (ends_at > span.0 && ends_at != span.1).then_some((span.0, ends_at))
+    let start = zone.timestamp_opt(span.0, 0).earliest()?.naive_local();
+    // By the clock on the day it ends, which needn't be the day it starts.
+    // Ending at midnight is the end of the day before.
+    let last = zone.timestamp_opt(span.1 - 1, 0).earliest()?.naive_local();
+    let end = zone.timestamp_opt(span.1, 0).earliest()?.naive_local();
+    let was = if end.date() == last.date() {
+        i64::from(end.hour() * 60 + end.minute())
+    } else {
+        DAY_MINUTES
+    };
+    let least = if start.date() == last.date() {
+        i64::from(start.hour() * 60 + start.minute()) + SLOT_MINUTES
+    } else {
+        SLOT_MINUTES
+    };
+    let now = snap_minute(was as f64 + minutes).clamp(least.min(DAY_MINUTES), DAY_MINUTES);
+    let ends_at = find_time(last.date(), now, zone)?;
+    // Never the other way from the pull: an event shorter than a slot has
+    // no less to go to.
+    let is_this_way = (ends_at > span.1) == (minutes > 0.);
+    (ends_at > span.0 && ends_at != span.1 && is_this_way).then_some((span.0, ends_at))
 }
 
 /// The slots dragged over on empty time, from `from` to `to` minutes into a
@@ -321,6 +336,51 @@ mod tests {
             Some((at(21, 16, 0), at(22, 0, 0)))
         );
         assert_eq!(stretch_span(squash, 4., &perth()), None);
+    }
+
+    #[test]
+    fn an_overnight_event_stretches_from_where_it_ends() {
+        let late = (at(21, 23, 0), at(22, 1, 0));
+        assert_eq!(
+            stretch_span(late, 30., &perth()),
+            Some((at(21, 23, 0), at(22, 1, 30)))
+        );
+        assert_eq!(
+            stretch_span(late, -500., &perth()),
+            Some((at(21, 23, 0), at(22, 0, 15)))
+        );
+        // To midnight is all of its own day: up, not on into the next.
+        let evening = (at(21, 22, 0), at(22, 0, 0));
+        assert_eq!(
+            stretch_span(evening, -30., &perth()),
+            Some((at(21, 22, 0), at(21, 23, 30)))
+        );
+        assert_eq!(stretch_span(evening, 30., &perth()), None);
+    }
+
+    #[test]
+    fn a_stretch_never_goes_the_other_way() {
+        let short = (at(21, 23, 50), at(21, 23, 55));
+        assert_eq!(stretch_span(short, -20., &perth()), None);
+        // Clocks go forward at 2 am on 8 March, and back at 2 am on
+        // 1 November: it's the time on the wall that's pulled.
+        let time = |month, day, hour, minute| {
+            New_York
+                .with_ymd_and_hms(2026, month, day, hour, minute, 0)
+                .latest()
+                .unwrap()
+                .timestamp()
+        };
+        let spring = (time(3, 8, 1, 0), time(3, 8, 4, 0));
+        assert_eq!(
+            stretch_span(spring, 15., &New_York),
+            Some((spring.0, time(3, 8, 4, 15)))
+        );
+        let autumn = (time(11, 1, 0, 30), time(11, 1, 3, 0));
+        assert_eq!(
+            stretch_span(autumn, -15., &New_York),
+            Some((autumn.0, time(11, 1, 2, 45)))
+        );
     }
 
     #[test]

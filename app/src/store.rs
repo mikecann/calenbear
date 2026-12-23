@@ -12,7 +12,7 @@ use calenbear_core::{
     get_local_midnight, list_visible_events, merge_duplicate_invites, name_guest, notes_to_text,
     CalendarEvent, CalendarInfo, EventDraft, MergedEvent, Participation,
 };
-use calenbear_google::{ClientFileProblem, CreatedEvent};
+use calenbear_google::{ClientFileProblem, CreatedEvent, UNLISTED_GUESTS};
 use chrono::{Datelike, Local, Months, NaiveDate, TimeZone};
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt;
@@ -21,7 +21,7 @@ use gpui_kit::*;
 use crate::access::{transition_access, Access, AccessEvent};
 use crate::editing::{transition_editing, EditSession, Editing, EditingEvent};
 use crate::month_load::{transition_month, MonthLoad, MonthLoadEvent};
-use crate::moving::{transition_moving, Guests, Move, Moving, MovingEvent};
+use crate::moving::{transition_moving, Move, Moving, MovingEvent};
 use crate::settings::Settings;
 use crate::shown_edits::ShownEdits;
 use crate::sign_in::{transition_sign_in, GoogleSignIn, SignInEvent};
@@ -363,7 +363,7 @@ impl CalendarStore {
         let hidden = self.settings.hidden_calendar_ids.clone();
         let store_access = self.access == Access::Granted;
         let task = cx.spawn(async move |this, cx| {
-            let result = cx
+            let mut result = cx
                 .background_executor()
                 .spawn(async move { source.list_events(starts_at, ends_at, &hidden, store_access) })
                 .await;
@@ -374,9 +374,18 @@ impl CalendarStore {
                     this.months.get(&month),
                     Some(MonthLoad::Reading { generation: g, .. }) if *g == generation
                 );
-                if let (true, Ok(read)) = (is_current, &result) {
-                    this.edits
+                if let (true, Ok(read)) = (is_current, &mut result) {
+                    this.edits.drop_gone(generation, &mut read.events);
+                    let settled = this
+                        .edits
                         .note_read(generation, &read.events, Instant::now());
+                    for event in &settled {
+                        for (other, load) in &mut this.months {
+                            if *other != month {
+                                load.correct_event(event, find_month_bounds(*other));
+                            }
+                        }
+                    }
                 }
                 let finished = transition_month(
                     this.months.get(&month),
@@ -457,11 +466,12 @@ impl CalendarStore {
     fn list_copies_between(&self, starts_at: i64, ends_at: i64) -> Vec<CalendarEvent> {
         let hidden = &self.settings.hidden_calendar_ids;
         let mut seen: HashSet<&str> = HashSet::new();
-        // One just moved here from another month is only in that one's read.
+        // One just moved here from another month is only in that one's read,
+        // or in neither until this one's read again.
         let moved_in = self
             .edits
-            .list_moved_ids()
-            .filter_map(|id| self.find_read_copy(id));
+            .list_moved()
+            .filter_map(|(id, was)| self.find_read_copy(id).or(was));
         list_months_between(starts_at, ends_at)
             .into_iter()
             .filter_map(|month| self.months.get(&month))
@@ -830,7 +840,9 @@ impl CalendarStore {
                 }
             });
         }
-        before.dedup_by(|a, b| a.0 == b.0);
+        // One over a month's end is in both, the same in each.
+        let mut seen = HashSet::new();
+        before.retain(|(id, _)| seen.insert(id.clone()));
         before
     }
 
@@ -878,7 +890,7 @@ impl CalendarStore {
                             Ok(EditSession {
                                 copy_id,
                                 was: google.draft.clone(),
-                                has_guests: google.has_guests,
+                                has_guests: google.has_guests(),
                                 google: Some(google),
                             })
                         }
@@ -985,7 +997,11 @@ impl CalendarStore {
         if was.as_ref().map(|was| (was.starts_at, was.ends_at)) != Some(times) {
             let mut copy_ids: Vec<String> = other_ids.iter().cloned().collect();
             copy_ids.push(copy_id.to_string());
-            self.edits.move_copies(&copy_ids, copy_id, times);
+            let copies: Vec<CalendarEvent> = copy_ids
+                .iter()
+                .filter_map(|id| self.find_copy(id))
+                .collect();
+            self.edits.move_copies(&copy_ids, &copies, copy_id, times);
             self.edits
                 .note_saved(&copy_ids, self.next_generation + 1, Instant::now());
         }
@@ -1077,7 +1093,7 @@ impl CalendarStore {
         }
         // One question at a time: the last one unanswered is a no. So it
         // moves from where it was before that, not from where it's shown.
-        self.put_back_move(cx);
+        self.put_back_moves(cx);
         let was = self
             .find_copy(&copy_id)
             .map_or((event.shown.starts_at, event.shown.ends_at), |copy| {
@@ -1086,7 +1102,16 @@ impl CalendarStore {
         if span == was {
             return;
         }
-        let guests = event.shown.guests.iter().filter(|g| !g.is_me).count();
+        let guests = event
+            .shown
+            .guests
+            .iter()
+            .filter(|g| !g.is_me)
+            .map(|g| {
+                let email = g.email.as_deref().unwrap_or(UNLISTED_GUESTS);
+                email.to_lowercase()
+            })
+            .collect();
         self.start_move(
             Move {
                 copy_id,
@@ -1094,11 +1119,7 @@ impl CalendarStore {
                 title: event.shown.title.clone(),
                 was,
                 now: span,
-                guests: if guests == 0 {
-                    Guests::Nobody
-                } else {
-                    Guests::People(guests)
-                },
+                guests,
                 repeats: event.shown.repeats,
                 is_undo: false,
             },
@@ -1108,10 +1129,15 @@ impl CalendarStore {
 
     fn start_move(&mut self, what: Move, cx: &mut Context<Self>) {
         // One question at a time: the last one unanswered is a no.
-        self.put_back_move(cx);
+        self.put_back_moves(cx);
         self.clear_notice();
+        let copies: Vec<CalendarEvent> = what
+            .copy_ids
+            .iter()
+            .filter_map(|id| self.find_copy(id))
+            .collect();
         self.edits
-            .move_copies(&what.copy_ids, &what.copy_id, what.now);
+            .move_copies(&what.copy_ids, &copies, &what.copy_id, what.now);
         let number = self.take_number();
         self.moves.push((number, Moving::start(what)));
         self.run_move(number, cx);
@@ -1119,30 +1145,36 @@ impl CalendarStore {
         cx.notify();
     }
 
-    /// The move waiting for a yes, if any.
-    pub fn find_move_to_confirm(&self) -> Option<&Move> {
-        self.moves.iter().find_map(|(_, moving)| match moving {
-            Moving::Asking(what) => Some(what),
+    /// The move waiting for a yes, if any, and its number. When there are
+    /// two (Google found guests on one while the other was asked about),
+    /// the one that's been waiting longest.
+    pub fn find_move_to_confirm(&self) -> Option<(u64, &Move)> {
+        self.moves.iter().find_map(|(number, moving)| match moving {
+            Moving::Asking(what) => Some((*number, what)),
             _ => None,
         })
     }
 
-    pub fn confirm_move(&mut self, cx: &mut Context<Self>) {
-        self.answer_move(MovingEvent::Confirmed, cx);
+    /// Yes to the move `number`, and to no other.
+    pub fn confirm_move(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.step_move(number, MovingEvent::Confirmed, cx);
     }
 
-    /// Puts back the move waiting for a yes. Whether there was one.
-    pub fn put_back_move(&mut self, cx: &mut Context<Self>) -> bool {
-        self.answer_move(MovingEvent::PutBack, cx)
+    /// Puts back the move `number`, if it's waiting for a yes.
+    pub fn put_back_move(&mut self, number: u64, cx: &mut Context<Self>) {
+        self.step_move(number, MovingEvent::PutBack, cx);
     }
 
-    fn answer_move(&mut self, event: MovingEvent, cx: &mut Context<Self>) -> bool {
-        let asking = self
-            .moves
-            .iter()
-            .find(|(_, moving)| matches!(moving, Moving::Asking(_)))
-            .map(|(number, _)| *number);
-        asking.is_some_and(|number| self.step_move(number, event, cx))
+    /// Puts back any move waiting for a yes. Whether there was one.
+    pub fn put_back_moves(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut any = false;
+        while let Some((number, _)) = self.find_move_to_confirm() {
+            if !self.step_move(number, MovingEvent::PutBack, cx) {
+                break;
+            }
+            any = true;
+        }
+        any
     }
 
     /// Moves the move `number` on, and does what its new state calls for.
@@ -1155,8 +1187,13 @@ impl CalendarStore {
         };
         self.moves[index].1 = next.clone();
         match next {
-            Moving::Asking(_) => {}
-            Moving::Saving { .. } => self.run_move(number, cx),
+            // Behind any already being asked about, so the question on
+            // screen stays the one you're answering.
+            Moving::Asking(_) => {
+                let asking = self.moves.remove(index);
+                self.moves.push(asking);
+            }
+            Moving::Saving(_) => self.run_move(number, cx),
             Moving::Saved(what) => {
                 self.moves.remove(index);
                 self.edits
@@ -1188,17 +1225,20 @@ impl CalendarStore {
     /// Sends the move `number` to Google, if that's where it's up to.
     fn run_move(&mut self, number: u64, cx: &mut Context<Self>) {
         let saving = self.moves.iter().find(|(n, _)| *n == number);
-        let Some((_, Moving::Saving { what, may_email })) = saving.cloned() else {
+        let Some((_, Moving::Saving(what))) = saving.cloned() else {
             return;
         };
         let source = self.source.clone();
+        // Your own other address is no-one to ask about.
+        let yours = self.settings.google_accounts.clone();
+        let may_email = [what.guests.as_slice(), &yours].concat();
         let task = cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     match &source {
                         Source::Mac(mac) => {
-                            mac.move_event(&what.copy_id, what.was, what.now, may_email)
+                            mac.move_event(&what.copy_id, what.was, what.now, &may_email)
                         }
                         Source::Demo => MoveOutcome::Saved,
                     }
@@ -1207,7 +1247,10 @@ impl CalendarStore {
             let _ = this.update(cx, |this, cx| {
                 let event = match outcome {
                     MoveOutcome::Saved => MovingEvent::Saved(Ok(())),
-                    MoveOutcome::HasGuests => MovingEvent::GuestsFound,
+                    MoveOutcome::HasGuests(mut guests) => {
+                        guests.retain(|g| !yours.iter().any(|y| y.eq_ignore_ascii_case(g)));
+                        MovingEvent::GuestsFound(guests)
+                    }
                     MoveOutcome::Failed(reason) => MovingEvent::Saved(Err(reason)),
                 };
                 this.step_move(number, event, cx);
@@ -1329,7 +1372,7 @@ impl CalendarStore {
             let _ = this.update(cx, |this, cx| {
                 match deleted {
                     Ok(()) => {
-                        this.edits.remove_made(&id);
+                        this.edits.note_gone(&id, this.next_generation + 1);
                         for load in this.months.values_mut() {
                             load.remove_event(&id);
                         }
@@ -1360,10 +1403,16 @@ impl CalendarStore {
                     let Source::Mac(mac) = &source else {
                         return None;
                     };
-                    before.iter().find_map(|(id, participation)| {
-                        mac.answer(std::slice::from_ref(id), to_google_answer(*participation))
-                            .describe_failure()
-                    })
+                    // Each whatever the others do.
+                    let failures: Vec<String> = before
+                        .iter()
+                        .filter_map(|(id, participation)| {
+                            let answer = to_google_answer(*participation);
+                            mac.answer(std::slice::from_ref(id), answer)
+                                .describe_failure()
+                        })
+                        .collect();
+                    failures.into_iter().next()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1401,8 +1450,11 @@ impl CalendarStore {
         self._clear_notice = None;
     }
 
-    /// Takes back what the notice up now says was done.
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
+    /// Takes back what the notice `id` says was done, if it's still up.
+    pub fn undo(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.notice.as_ref().is_none_or(|notice| notice.id != id) {
+            return;
+        }
         let undo = self.notice.take().and_then(|notice| notice.undo);
         self.clear_notice();
         match undo {
@@ -1523,6 +1575,8 @@ impl CalendarStore {
                 .iter()
                 .position(|e| e.copy_ids.iter().any(|c| copy_ids.contains(c)))
         });
+        // One just made has Google's id by now.
+        let same = same.or_else(|| merged.iter().position(|e| self.find_box_id(e) == id));
         self.picked = same.map(|index| merged[index].clone());
     }
 }
@@ -1568,10 +1622,10 @@ fn describe_move(what: &Move) -> String {
             (false, false) => format!("Moved to {to}"),
         }
     };
-    match what.guests {
-        Guests::Nobody => place,
-        Guests::People(1) => format!("{place}, and emailed its guest"),
-        Guests::People(_) | Guests::Some => format!("{place}, and emailed its guests"),
+    match what.guests.as_slice() {
+        [] => place,
+        [one] if one != UNLISTED_GUESTS => format!("{place}, and emailed its guest"),
+        _ => format!("{place}, and emailed its guests"),
     }
 }
 

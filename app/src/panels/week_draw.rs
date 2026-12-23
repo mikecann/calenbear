@@ -906,16 +906,30 @@ fn listen_to_pointer(panel: WeakEntity<WeekPanel>) -> impl IntoElement {
                     // Let go where the window couldn't hear it. A press that
                     // hasn't moved waits: a stray move isn't a release.
                     let hand = panel.find_hand(event.position);
-                    if event.pressed_button.is_none() && panel.grab.has_moved(hand) {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        panel.move_hand(event.position, cx);
+                    } else if panel.grab.has_moved(hand) {
                         panel.lose_hold();
+                        cx.notify();
                     }
-                    cx.notify();
                 });
+            });
+            let this = panel.clone();
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                // Pressed again without being let go: that wasn't heard. The
+                // press goes on to whatever it's on.
+                if phase == DispatchPhase::Capture {
+                    let _ = this.update(cx, |panel, _| {
+                        if !panel.grab.is_idle() {
+                            panel.lose_hold();
+                        }
+                    });
+                }
             });
             let this = panel.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                    let _ = this.update(cx, |panel, cx| panel.let_go(window, cx));
+                    let _ = this.update(cx, |panel, cx| panel.let_go(event.position, window, cx));
                 }
             });
             let this = panel.clone();

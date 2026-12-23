@@ -127,7 +127,7 @@ impl<K: Clone + PartialEq> Grab<K> {
             return false;
         }
         *self = match what {
-            Pressed::Event(key) if is_fixed(&key) => Grab::Tugging {
+            Pressed::Event(key) | Pressed::EventEnd(key) if is_fixed(&key) => Grab::Tugging {
                 key,
                 from,
                 to: hand,

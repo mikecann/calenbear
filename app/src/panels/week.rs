@@ -66,7 +66,10 @@ impl Naming {
 /// From and to minutes on a day of a week, in unix seconds.
 pub fn find_slots(week: i64, day: i64, from: i64, to: i64) -> Option<(i64, i64)> {
     let date = find_monday(week).checked_add_days(Days::new(u64::try_from(day).ok()?))?;
-    Some((find_time(date, from, &Local)?, find_time(date, to, &Local)?))
+    let (starts_at, ends_at) = (find_time(date, from, &Local)?, find_time(date, to, &Local)?);
+    // Over the hour the clocks skip, both can be the same time or less.
+    let least = if to > from { SLOT_MINUTES * 60 } else { 0 };
+    Some((starts_at, ends_at.max(starts_at + least)))
 }
 
 pub struct WeekPanel {
@@ -79,6 +82,10 @@ pub struct WeekPanel {
     pub(super) views: BTreeMap<i64, Rc<WeekView>>,
     /// The calendars changed: work them out again.
     is_stale: bool,
+    /// Where the pointer last was with the button down.
+    hand_at: Point<Pixels>,
+    /// The start and end of the event in the hand when it was picked up.
+    held_from: Option<(i64, i64)>,
     pub(super) boxes: Stage<BoxKey, Rc<TimedBox>>,
     pub(super) bars: Stage<BoxKey, Rc<Bar>>,
     pub(super) bars_height: Glide,
@@ -118,6 +125,8 @@ impl WeekPanel {
             camera: Glide::at_rest(week as f64),
             views: BTreeMap::new(),
             is_stale: true,
+            hand_at: Point::default(),
+            held_from: None,
             boxes: Stage::new(Closeness {
                 across: 0.002,
                 down: 0.3,
@@ -175,7 +184,7 @@ impl WeekPanel {
                 .hold(week as f64 - turn as f64, self.camera.speed());
         }
         self.finish_naming(false, cx);
-        self.grab.cancel();
+        self.lose_hold();
         self.week = week;
         self.camera.aim(week as f64);
         self.title.show(format_title(week), turn as f32);
@@ -275,6 +284,13 @@ impl WeekPanel {
             return;
         }
         self.scrolling = None;
+        if self.grab.is_idle() {
+            self.hand_at = event.position;
+            self.held_from = match &what {
+                Pressed::Event(key) | Pressed::EventEnd(key) => self.find_shown_span(key),
+                Pressed::Empty => None,
+            };
+        }
         self.grab.press(what, self.find_hand(event.position));
         cx.notify();
     }
@@ -283,20 +299,33 @@ impl WeekPanel {
         self.boxes.get(key).map(|actor| actor.item.clone())
     }
 
-    /// Where the event in the hand would land: its new start and end.
+    fn find_shown_span(&self, key: &BoxKey) -> Option<(i64, i64)> {
+        let shown = &self.find_timed(key)?.event.shown;
+        Some((shown.starts_at, shown.ends_at))
+    }
+
+    /// Where the event in the hand would land: its new start and end, from
+    /// where it was when it was picked up.
     pub(super) fn find_landing(&self) -> Option<(i64, i64)> {
-        let shown = &self.find_timed(self.grab.held()?)?.event.shown;
-        let span = (shown.starts_at, shown.ends_at);
+        self.grab.held()?;
+        let span = self.held_from?;
         Some(self.grab.find_landing(span).unwrap_or(span))
+    }
+
+    /// The pointer's moved, with the button down.
+    pub(super) fn move_hand(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.hand_at = at;
+        self.move_grab(cx);
+        cx.notify();
     }
 
     /// Follows the pointer with whatever it has hold of, scrolling when
     /// it's by the edge. Whether it's scrolling.
-    fn follow_hand(&mut self, seconds: f64, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn follow_hand(&mut self, seconds: f64, cx: &mut Context<Self>) -> bool {
         if self.grab.is_idle() {
             return false;
         }
-        let at = window.mouse_position();
+        let at = self.hand_at;
         let mut is_scrolling = false;
         if self.grab.is_dragging() && self.grab.find_tug().is_none() {
             let view = self.hours_scroll.bounds();
@@ -309,13 +338,21 @@ impl WeekPanel {
             };
             let offset = self.hours_scroll.offset();
             let least = f32::from(view.size.height) - 24. * self.hour_height;
+            let least = least.min(0.);
             let y = (f32::from(offset.y) + push * EDGE_SPEED * seconds as f32).clamp(least, 0.);
             if push != 0. && y != f32::from(offset.y) {
                 self.hours_scroll.set_offset(point(offset.x, px(y)));
                 is_scrolling = true;
             }
         }
-        let hand = self.find_hand(at);
+        self.move_grab(cx);
+        is_scrolling
+    }
+
+    /// Has what's in the hand where the hand is: a press that's gone far
+    /// enough becomes a drag, or a tug at what won't move.
+    fn move_grab(&mut self, cx: &mut Context<Self>) {
+        let hand = self.find_hand(self.hand_at);
         let mut why_fixed = None;
         let is_new_drag = {
             let (store, boxes) = (self.store.read(cx), &self.boxes);
@@ -340,14 +377,20 @@ impl WeekPanel {
                 actor.pull.1.put(f64::from(down));
             }
         }
-        is_scrolling
     }
 
     /// The pointer lets go of whatever it has hold of.
-    pub(super) fn let_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn let_go(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.grab.is_idle() {
             return;
         }
+        // It may have moved since the last frame.
+        self.move_hand(at, cx);
         let landing = self.find_landing();
         self.spring_back();
         match self.grab.release() {
@@ -362,11 +405,21 @@ impl WeekPanel {
             }
             Dropped::ClickedEmpty => self.store.update(cx, |store, cx| store.clear_pick(cx)),
             Dropped::Changed(key) => {
-                if let (Some(timed), Some(span)) = (self.find_timed(&key), landing) {
-                    self.store
-                        .update(cx, |store, cx| store.move_event(&timed.event, span, cx));
-                    self.is_stale = true;
-                }
+                self.is_stale = true;
+                let (Some(timed), Some(span)) = (self.find_timed(&key), landing) else {
+                    return;
+                };
+                // Read again while it was in the hand, and it's not where it
+                // was picked up from: someone else moved it.
+                let is_where_it_was = self.find_shown_span(&key) == self.held_from;
+                self.store.update(cx, |store, cx| {
+                    if is_where_it_was {
+                        store.move_event(&timed.event, span, cx);
+                    } else {
+                        let text = "It changed while you had hold of it, so it's been left alone";
+                        store.show_notice(text.into(), None, cx);
+                    }
+                });
             }
             Dropped::Covered { day, from, to } => self.start_naming(day, from, to, window, cx),
         }
@@ -590,7 +643,10 @@ impl WeekPanel {
                     key: key.clone(),
                     spot: landing
                         .filter(|_| held.as_ref() == Some(key))
-                        .and_then(|landing| find_held_spot(*week, landing, timed.spot))
+                        .and_then(|landing| {
+                            let from = self.held_from.unwrap_or(landing);
+                            find_held_spot(*week, from, landing, timed.spot)
+                        })
                         .unwrap_or(timed.spot),
                     scene: *week,
                     manner: find_manner(&key.0, &timed.event.shown.calendar_id),
@@ -646,7 +702,7 @@ impl WeekPanel {
         };
         let hovered = self.hovered.as_ref().filter(|_| !self.grab.is_dragging());
         self.boxes.lift(|key, timed| {
-            let is_asked = asking.is_some_and(|m| m.copy_ids.contains(&timed.event.shown.id));
+            let is_asked = asking.is_some_and(|(_, m)| m.copy_ids.contains(&timed.event.shown.id));
             if grabbed == Some(key) || is_asked || is_picked(&timed.event.shown.id) {
                 1.
             } else if hovered == Some(key) {
@@ -691,16 +747,37 @@ impl WeekPanel {
     }
 }
 
-/// Where an event held over its `landing` is drawn: the whole of its day's
-/// width, over what's there. `None` when that's not in `week`.
-fn find_held_spot(week: i64, landing: (i64, i64), laid_out: Spot) -> Option<Spot> {
-    let start = Local.timestamp_opt(landing.0, 0).single()?;
-    let day = i64::from(start.num_days_from_ce() - 1) - week * 7;
-    let top = f64::from(start.hour() * 60 + start.minute());
+/// Where a box held over its `landing` is drawn: the whole of its day's
+/// width, over what's there. `from` is where the event was, `laid_out` where
+/// this box of it was drawn. `None` when that's not in `week`.
+fn find_held_spot(
+    week: i64,
+    from: (i64, i64),
+    landing: (i64, i64),
+    laid_out: Spot,
+) -> Option<Spot> {
+    let find_place = |at: i64| {
+        let at = Local.timestamp_opt(at, 0).single()?;
+        let day = i64::from(at.num_days_from_ce() - 1) - week * 7;
+        Some((day, f64::from(at.hour() * 60 + at.minute())))
+    };
+    let ((from_day, _), (day, top)) = (find_place(from.0)?, find_place(landing.0)?);
+    let laid_out_day = laid_out.left.floor() as i64;
+    if laid_out_day != from_day {
+        // The rest of one that began the day before: it goes along by as
+        // many days, from midnight still, to where the event now ends.
+        let day = laid_out_day + day - from_day;
+        let (end_day, end) = find_place(landing.1)?;
+        let end = if end_day > day { 24. * 60. } else { end };
+        return (0..7).contains(&day).then_some(Spot {
+            left: day as f64 + laid_out.left.fract(),
+            height: end.max(SLOT_MINUTES as f64),
+            ..laid_out
+        });
+    }
     let minutes = ((landing.1 - landing.0) / 60).max(SLOT_MINUTES) as f64;
     // Stretched, it keeps the place it has beside its neighbours.
-    let is_same_slot = laid_out.left.floor() as i64 == day && laid_out.top == top;
-    let (left, width) = if is_same_slot {
+    let (left, width) = if laid_out_day == day && laid_out.top == top {
         (laid_out.left, laid_out.width)
     } else {
         (day as f64, 1.)
@@ -754,7 +831,7 @@ impl Render for WeekPanel {
         } else {
             self.clock.tick(Instant::now())
         };
-        let mut moving = self.follow_hand(seconds.min(0.1), window, cx);
+        let mut moving = self.follow_hand(seconds.min(0.1), cx);
         if !matches!(self.swipe, Swipe::Across { .. }) {
             moving |= self.camera.step(Feel::SLIDE, seconds, 0.0005);
         }
@@ -821,12 +898,32 @@ mod tests {
             width: 0.5,
             height: 60.,
         };
+        let was = find_slots(week, 2, 600, 660).unwrap();
         let moved = find_slots(week, 3, 660, 720).unwrap();
-        let spot = find_held_spot(week, moved, laid_out).unwrap();
+        let spot = find_held_spot(week, was, moved, laid_out).unwrap();
         assert_eq!((spot.left, spot.width, spot.top), (3., 1., 660.));
         let stretched = find_slots(week, 2, 600, 690).unwrap();
-        let spot = find_held_spot(week, stretched, laid_out).unwrap();
+        let spot = find_held_spot(week, was, stretched, laid_out).unwrap();
         assert_eq!((spot.left, spot.width, spot.height), (2.5, 0.5, 90.));
-        assert_eq!(find_held_spot(week + 1, moved, laid_out), None);
+        // Out of this week altogether: not here.
+        let next_week = find_slots(week + 1, 0, 600, 660).unwrap();
+        assert_eq!(find_held_spot(week, was, next_week, laid_out), None);
+    }
+
+    #[test]
+    fn the_rest_of_an_event_from_the_night_before_goes_along_with_it() {
+        let week = find_week(2026, 12, 23);
+        // From Sunday 11 pm to Monday 1 am.
+        let sunday = find_slots(week - 1, 6, 1380, 1440).unwrap();
+        let was = (sunday.0, sunday.1 + 3600);
+        let rest = Spot {
+            left: 0.,
+            top: 0.,
+            width: 1.,
+            height: 60.,
+        };
+        let later = (was.0 + 86_400 + 1800, was.1 + 86_400 + 1800);
+        let spot = find_held_spot(week, was, later, rest).unwrap();
+        assert_eq!((spot.left, spot.top, spot.height), (1., 0., 90.));
     }
 }

@@ -126,6 +126,20 @@ impl MonthLoad {
         }
     }
 
+    /// Has an event read since in another month as that has it: moved, or
+    /// out of this month (`starts_at` to `ends_at`) altogether.
+    pub fn correct_event(&mut self, event: &CalendarEvent, (starts_at, ends_at): (i64, i64)) {
+        if event.starts_at < ends_at && event.ends_at > starts_at {
+            self.edit_events(|held| {
+                if held.id == event.id {
+                    *held = event.clone();
+                }
+            });
+        } else {
+            self.remove_event(&event.id);
+        }
+    }
+
     /// Drops an event deleted here, before the next read does.
     pub fn remove_event(&mut self, id: &str) {
         if let MonthLoad::Ready { events }

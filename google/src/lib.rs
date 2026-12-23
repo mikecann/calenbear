@@ -13,7 +13,7 @@ mod oauth;
 mod tokens;
 
 pub use api::{Answer, GoogleError};
-pub use edit::EditableEvent;
+pub use edit::{EditableEvent, UNLISTED_GUESTS};
 pub use oauth::{start_sign_in, PendingSignIn};
 pub use tokens::{forget_account, ClientFile, ClientFileProblem};
 
@@ -122,7 +122,7 @@ impl GoogleAccount {
             return Err(GoogleError::NotYours);
         }
         edit::to_editable(&read, &self.email)
-            .ok_or_else(|| GoogleError::BadAnswer("no start or end".into()))
+            .ok_or_else(|| GoogleError::BadAnswer("no start, end or version".into()))
     }
 
     /// Saves what `now` changes from `was` (as `read_for_editing` gave it),
@@ -140,7 +140,7 @@ impl GoogleAccount {
             return Ok(false);
         };
         self.session
-            .patch_event(&calendar, &event, was.etag(), &changes, was.has_guests)?;
+            .patch_event(&calendar, &event, was.etag(), &changes, was.has_guests())?;
         Ok(true)
     }
 

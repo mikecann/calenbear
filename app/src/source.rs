@@ -94,8 +94,9 @@ impl AnswerOutcome {
 #[derive(Debug, PartialEq, Eq)]
 pub enum MoveOutcome {
     Saved,
-    /// Not sent: it has guests who'd be emailed.
-    HasGuests,
+    /// Not sent: it has guests you haven't said yes to emailing. All of
+    /// them, by address.
+    HasGuests(Vec<String>),
     Failed(String),
 }
 
@@ -493,14 +494,14 @@ impl MacSource {
     }
 
     /// Moves the copy `copy_id` from `was` to `now` (start and end), if
-    /// it's still at `was` in Google. When it turns out to have guests, who
-    /// Google would email, it's left alone unless `may_email`.
+    /// it's still at `was` in Google. When it turns out to have guests besides
+    /// `may_email`, who Google would email, it's left alone.
     pub fn move_event(
         &self,
         copy_id: &str,
         was: (i64, i64),
         now: (i64, i64),
-        may_email: bool,
+        may_email: &[String],
     ) -> MoveOutcome {
         let read = match self.read_for_editing(copy_id) {
             Ok(read) => read,
@@ -509,8 +510,9 @@ impl MacSource {
         if (read.draft.starts_at, read.draft.ends_at) != was {
             return MoveOutcome::Failed("someone moved it in Google first".into());
         }
-        if read.has_guests && !may_email {
-            return MoveOutcome::HasGuests;
+        let is_agreed = |guest: &String| may_email.iter().any(|g| g.eq_ignore_ascii_case(guest));
+        if !read.guests.iter().all(is_agreed) {
+            return MoveOutcome::HasGuests(read.guests);
         }
         let draft = EventDraft {
             starts_at: now.0,

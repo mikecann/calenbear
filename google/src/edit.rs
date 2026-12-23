@@ -14,8 +14,9 @@ use crate::convert::read_time;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditableEvent {
     pub draft: EventDraft,
-    /// Others are invited, so saving emails them the change.
-    pub has_guests: bool,
+    /// Who else is invited, by address: saving emails them the change.
+    /// `UNLISTED_GUESTS` stands for any Google didn't name.
+    pub guests: Vec<String>,
     /// Google's version of it when read: saving fails if it has changed
     /// since, rather than undoing someone else's change.
     pub(crate) etag: String,
@@ -26,13 +27,21 @@ pub struct EditableEvent {
     end_time_zone: Option<String>,
 }
 
+/// In `EditableEvent::guests`, a guest list too long for Google to send.
+pub const UNLISTED_GUESTS: &str = "*";
+
 impl EditableEvent {
+    pub fn has_guests(&self) -> bool {
+        !self.guests.is_empty()
+    }
+
     pub(crate) fn etag(&self) -> &str {
         &self.etag
     }
 }
 
-/// `event` as Google sent it, read by the account `email`.
+/// `event` as Google sent it, read by the account `email`. `None` without a
+/// start and end, or a version (its etag) to check a save against.
 pub(crate) fn to_editable(event: &Value, email: &str) -> Option<EditableEvent> {
     let (starts_at, all_day) = read_time(&event["start"])?;
     let (ends_at, _) = read_time(&event["end"])?;
@@ -44,12 +53,22 @@ pub(crate) fn to_editable(event: &Value, email: &str) -> Option<EditableEvent> {
                 .is_some_and(|address| address.eq_ignore_ascii_case(email))
     };
     // A guest list too long for Google to send has guests, whoever's in it.
-    let has_guests = event["attendeesOmitted"].as_bool() == Some(true)
-        || event["attendees"].as_array().is_some_and(|guests| {
-            guests
-                .iter()
-                .any(|g| !is_you(g) && g["resource"].as_bool() != Some(true))
-        });
+    let mut guests: Vec<String> = event["attendees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| !is_you(g) && g["resource"].as_bool() != Some(true))
+        .map(|g| {
+            g["email"]
+                .as_str()
+                .unwrap_or(UNLISTED_GUESTS)
+                .to_lowercase()
+        })
+        .collect();
+    if event["attendeesOmitted"].as_bool() == Some(true) {
+        guests.push(UNLISTED_GUESTS.to_string());
+    }
+    let etag = event["etag"].as_str().filter(|etag| !etag.is_empty())?;
     Some(EditableEvent {
         draft: EventDraft {
             title: text("summary"),
@@ -59,8 +78,8 @@ pub(crate) fn to_editable(event: &Value, email: &str) -> Option<EditableEvent> {
             ends_at,
             all_day,
         },
-        has_guests,
-        etag: text("etag"),
+        guests,
+        etag: etag.to_string(),
         start_time_zone: event["start"]["timeZone"].as_str().map(str::to_string),
         end_time_zone: event["end"]["timeZone"].as_str().map(str::to_string),
     })
@@ -152,7 +171,7 @@ mod tests {
         assert_eq!(editable.draft.title, "Squash");
         assert_eq!(editable.draft.notes, "Bring racquet (https://x.example/r)");
         assert_eq!(editable.draft.ends_at - editable.draft.starts_at, 3600);
-        assert!(editable.has_guests);
+        assert!(editable.has_guests());
         assert_eq!(editable.etag(), "\"3\"");
     }
 
@@ -160,9 +179,16 @@ mod tests {
     fn an_event_whose_guests_google_left_out_has_guests() {
         let mut big = event();
         big["attendees"] = json!([{"email": ME, "self": true}]);
-        assert!(!to_editable(&big, ME).unwrap().has_guests);
+        assert!(!to_editable(&big, ME).unwrap().has_guests());
         big["attendeesOmitted"] = json!(true);
-        assert!(to_editable(&big, ME).unwrap().has_guests);
+        assert_eq!(to_editable(&big, ME).unwrap().guests, [UNLISTED_GUESTS]);
+    }
+
+    #[test]
+    fn an_event_with_no_version_to_check_isnt_editable() {
+        let mut unversioned = event();
+        unversioned["etag"] = json!("");
+        assert_eq!(to_editable(&unversioned, ME), None);
     }
 
     #[test]

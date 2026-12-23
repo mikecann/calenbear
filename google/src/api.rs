@@ -409,17 +409,19 @@ impl Session {
         changes: &Value,
         tell_guests: bool,
     ) -> Result<(), GoogleError> {
+        // Without it Google would take the change whatever's there now.
+        if etag.is_empty() {
+            return Err(GoogleError::BadAnswer("no version".into()));
+        }
         let url = event_url(calendar_id, event_id);
         self.with_token(|token| {
-            let mut request = self
-                .agent
+            self.agent
                 .request("PATCH", &url)
                 .set("Authorization", &format!("Bearer {token}"))
-                .query("sendUpdates", if tell_guests { "all" } else { "none" });
-            if !etag.is_empty() {
-                request = request.set("If-Match", etag);
-            }
-            request.send_json(changes).map_err(to_error)?;
+                .set("If-Match", etag)
+                .query("sendUpdates", if tell_guests { "all" } else { "none" })
+                .send_json(changes)
+                .map_err(to_error)?;
             Ok(())
         })
     }
@@ -446,17 +448,19 @@ impl Session {
         event_id: &str,
         etag: &str,
     ) -> Result<(), GoogleError> {
+        // Without it Google would take the change whatever's there now.
+        if etag.is_empty() {
+            return Err(GoogleError::BadAnswer("no version".into()));
+        }
         let url = event_url(calendar_id, event_id);
         self.with_token(|token| {
-            let mut request = self
-                .agent
+            self.agent
                 .request("DELETE", &url)
                 .set("Authorization", &format!("Bearer {token}"))
-                .query("sendUpdates", "none");
-            if !etag.is_empty() {
-                request = request.set("If-Match", etag);
-            }
-            request.call().map_err(to_error)?;
+                .set("If-Match", etag)
+                .query("sendUpdates", "none")
+                .call()
+                .map_err(to_error)?;
             Ok(())
         })
     }

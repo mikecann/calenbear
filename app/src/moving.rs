@@ -4,15 +4,6 @@
 
 use crate::access::RefusedMove;
 
-/// Who'd get an email about a change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Guests {
-    Nobody,
-    People(usize),
-    /// Google says there are some, but not who.
-    Some,
-}
-
 /// An event put somewhere else, or made longer or shorter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Move {
@@ -24,7 +15,9 @@ pub struct Move {
     /// Its start and end before and after.
     pub was: (i64, i64),
     pub now: (i64, i64),
-    pub guests: Guests,
+    /// Who'd get an email about it, by address: all you've said yes to when
+    /// it's sent.
+    pub guests: Vec<String>,
     /// One of a repeating event's: only this one moves.
     pub repeats: bool,
     pub is_undo: bool,
@@ -52,11 +45,9 @@ pub enum Moving {
     /// It has guests: shown in its new place, waiting for a yes before
     /// anything's sent.
     Asking(Move),
-    /// On its way to Google. `may_email` once you've said yes.
-    Saving {
-        what: Move,
-        may_email: bool,
-    },
+    /// On its way to Google: nobody'd be emailed but the guests it names,
+    /// and you've said yes to those.
+    Saving(Move),
     // How it ended.
     Saved(Move),
     PutBack(Move),
@@ -72,27 +63,25 @@ pub enum MovingEvent {
     Confirmed,
     /// "Put it back".
     PutBack,
-    /// Google's copy has guests the one shown here didn't.
-    GuestsFound,
+    /// Google's copy has guests you haven't been asked about: all of them.
+    GuestsFound(Vec<String>),
     Saved(Result<(), String>),
 }
 
 impl Moving {
     /// Where a move starts: with a question, if anyone would be emailed.
     pub fn start(what: Move) -> Self {
-        match what.guests {
-            Guests::Nobody => Moving::Saving {
-                what,
-                may_email: false,
-            },
-            Guests::People(_) | Guests::Some => Moving::Asking(what),
+        if what.guests.is_empty() {
+            Moving::Saving(what)
+        } else {
+            Moving::Asking(what)
         }
     }
 
     pub fn what(&self) -> &Move {
         match self {
             Moving::Asking(what)
-            | Moving::Saving { what, .. }
+            | Moving::Saving(what)
             | Moving::Saved(what)
             | Moving::PutBack(what)
             | Moving::Failed { what, .. } => what,
@@ -102,23 +91,13 @@ impl Moving {
 
 pub fn transition_moving(state: Moving, event: MovingEvent) -> Result<Moving, RefusedMove> {
     match (state, event) {
-        (Moving::Asking(what), MovingEvent::Confirmed) => Ok(Moving::Saving {
-            what,
-            may_email: true,
-        }),
+        (Moving::Asking(what), MovingEvent::Confirmed) => Ok(Moving::Saving(what)),
         (Moving::Asking(what), MovingEvent::PutBack) => Ok(Moving::PutBack(what)),
-        (
-            Moving::Saving {
-                what,
-                may_email: false,
-            },
-            MovingEvent::GuestsFound,
-        ) => Ok(Moving::Asking(Move {
-            guests: Guests::Some,
-            ..what
-        })),
-        (Moving::Saving { what, .. }, MovingEvent::Saved(Ok(()))) => Ok(Moving::Saved(what)),
-        (Moving::Saving { what, .. }, MovingEvent::Saved(Err(reason))) => {
+        (Moving::Saving(what), MovingEvent::GuestsFound(guests)) => {
+            Ok(Moving::Asking(Move { guests, ..what }))
+        }
+        (Moving::Saving(what), MovingEvent::Saved(Ok(()))) => Ok(Moving::Saved(what)),
+        (Moving::Saving(what), MovingEvent::Saved(Err(reason))) => {
             Ok(Moving::Failed { what, reason })
         }
         _ => Err(RefusedMove),
@@ -129,14 +108,14 @@ pub fn transition_moving(state: Moving, event: MovingEvent) -> Result<Moving, Re
 mod tests {
     use super::*;
 
-    fn create_move(guests: Guests) -> Move {
+    fn create_move(guests: &[&str]) -> Move {
         Move {
             copy_id: "a".into(),
             copy_ids: vec!["a".into(), "b".into()],
             title: "Squash".into(),
             was: (0, 3600),
             now: (900, 4500),
-            guests,
+            guests: guests.iter().map(|g| g.to_string()).collect(),
             repeats: false,
             is_undo: false,
         }
@@ -144,7 +123,7 @@ mod tests {
 
     #[test]
     fn nothing_with_guests_is_sent_without_a_yes() {
-        let asking = Moving::start(create_move(Guests::People(3)));
+        let asking = Moving::start(create_move(&["sam@x.example"]));
         assert!(matches!(asking, Moving::Asking(_)));
         assert_eq!(
             transition_moving(asking.clone(), MovingEvent::Saved(Ok(()))),
@@ -152,10 +131,7 @@ mod tests {
         );
         assert!(matches!(
             transition_moving(asking.clone(), MovingEvent::Confirmed),
-            Ok(Moving::Saving {
-                may_email: true,
-                ..
-            })
+            Ok(Moving::Saving(_))
         ));
         assert!(matches!(
             transition_moving(asking, MovingEvent::PutBack),
@@ -164,20 +140,22 @@ mod tests {
     }
 
     #[test]
-    fn guests_only_google_knew_about_are_asked_about_once() {
-        let saving = Moving::start(create_move(Guests::Nobody));
-        let asking = transition_moving(saving, MovingEvent::GuestsFound).unwrap();
-        assert_eq!(asking.what().guests, Guests::Some);
+    fn guests_you_werent_asked_about_are_asked_about() {
+        let saving = Moving::start(create_move(&[]));
+        assert!(matches!(saving, Moving::Saving(_)));
+        let found = MovingEvent::GuestsFound(vec!["sam@x.example".into()]);
+        let asking = transition_moving(saving, found).unwrap();
+        assert!(matches!(&asking, Moving::Asking(what) if what.guests == ["sam@x.example"]));
+        // Another was added while you were being asked.
         let saving = transition_moving(asking, MovingEvent::Confirmed).unwrap();
-        assert_eq!(
-            transition_moving(saving, MovingEvent::GuestsFound),
-            Err(RefusedMove)
-        );
+        let both = vec!["sam@x.example".to_string(), "alex@x.example".to_string()];
+        let again = transition_moving(saving, MovingEvent::GuestsFound(both.clone())).unwrap();
+        assert!(matches!(again, Moving::Asking(what) if what.guests == both));
     }
 
     #[test]
     fn a_move_on_its_way_cant_be_put_back_or_sent_twice() {
-        let saving = Moving::start(create_move(Guests::Nobody));
+        let saving = Moving::start(create_move(&[]));
         for event in [MovingEvent::PutBack, MovingEvent::Confirmed] {
             assert_eq!(transition_moving(saving.clone(), event), Err(RefusedMove));
         }
@@ -187,7 +165,7 @@ mod tests {
 
     #[test]
     fn undoing_a_move_asks_the_guests_question_again() {
-        let undo = create_move(Guests::People(2)).undo();
+        let undo = create_move(&["sam@x.example", "alex@x.example"]).undo();
         assert_eq!((undo.was, undo.now), ((900, 4500), (0, 3600)));
         assert!(matches!(Moving::start(undo), Moving::Asking(_)));
     }

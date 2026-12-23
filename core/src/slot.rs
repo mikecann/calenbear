@@ -124,8 +124,13 @@ pub enum Swipe {
     /// Scrolling the hours: left alone until the next touch.
     Down,
     /// Pulling the week, this many pixels so far (positive to the next
-    /// week), and how fast.
-    Across { pulled: f32, speed: f32 },
+    /// week), and how fast: a running average over `weight` of
+    /// `SPEED_OVER`, less at the start.
+    Across {
+        pulled: f32,
+        speed: f32,
+        weight: f32,
+    },
     /// Let go: what's left of the flick is ignored until the next touch.
     Spent,
 }
@@ -151,6 +156,17 @@ pub enum SwipePhase {
     Ended,
 }
 
+/// A running average speed and the weight behind it, `by` more pixels and
+/// `seconds` on. Each event counts for the time it took: two that come
+/// together, one held up behind the other, aren't twice as fast.
+fn average_speed((speed, weight): (f32, f32), by: f32, seconds: f32) -> (f32, f32) {
+    let seconds = seconds.max(0.0001);
+    let kept = (-seconds / Swipe::SPEED_OVER).exp();
+    let now = weight * kept + 1. - kept;
+    let total = speed * weight * kept + by / seconds * (1. - kept);
+    (total / now, now)
+}
+
 impl Swipe {
     /// Pixels before it's clear which way a scroll is going.
     const DECIDE_AFTER: f32 = 6.;
@@ -162,10 +178,14 @@ impl Swipe {
     const FAR_ENOUGH: f32 = 0.3;
     /// Pixels a second at which a short flick turns it too.
     const FAST_ENOUGH: f32 = 450.;
+    /// And pixels it has to have gone.
+    const FLICK_AT_LEAST: f32 = 30.;
     /// The last this many seconds, roughly, are what a flick's speed is.
-    const SPEED_OVER: f32 = 0.04;
+    /// Events can come late and in bunches when a frame's slow to draw, so
+    /// not just the last few.
+    const SPEED_OVER: f32 = 0.1;
     /// Held still this long (in seconds) before it's let go, it's no flick.
-    const HELD_STILL: f32 = 0.1;
+    const HELD_STILL: f32 = 0.15;
 
     /// Takes one scroll event: how far the content moves across and down
     /// (GPUI's delta: negative across is towards the next week), `seconds`
@@ -216,23 +236,28 @@ impl Swipe {
                     return Swiped::Nothing;
                 }
                 if across.abs() > down.abs() * Self::MOSTLY {
+                    // The fingers may have rested before they moved.
+                    let (speed, weight) = average_speed((0., 0.), -across, seconds.min(0.03));
                     *self = Swipe::Across {
                         pulled: -across,
-                        speed: 0.,
+                        speed,
+                        weight,
                     };
-                    return Swiped::Pulled {
-                        by: -across,
-                        speed: 0.,
-                    };
+                    return Swiped::Pulled { by: -across, speed };
                 }
                 *self = Swipe::Down;
                 Swiped::Nothing
             }
-            Swipe::Across { pulled, speed } => {
+            Swipe::Across {
+                pulled,
+                speed,
+                weight,
+            } => {
                 if phase == SwipePhase::Ended {
                     *self = Swipe::Spent;
                     let far = pulled / width.max(1.);
                     let flicked = seconds < Self::HELD_STILL
+                        && pulled.abs() > Self::FLICK_AT_LEAST
                         && speed.abs() > Self::FAST_ENOUGH
                         && speed.signum() == pulled.signum();
                     let turn = if far.abs() > Self::FAR_ENOUGH || flicked {
@@ -243,12 +268,12 @@ impl Swipe {
                     return Swiped::LetGo { turn };
                 }
                 let pulled = (pulled - across).clamp(-width, width);
-                // Each counts for the time it took: two that come together,
-                // one held up behind the other, aren't a fast flick.
-                let seconds = seconds.max(0.0001);
-                let kept = (-seconds / Self::SPEED_OVER).exp();
-                let speed = speed * kept - across / seconds * (1. - kept);
-                *self = Swipe::Across { pulled, speed };
+                let (speed, weight) = average_speed((speed, weight), -across, seconds);
+                *self = Swipe::Across {
+                    pulled,
+                    speed,
+                    weight,
+                };
                 Swiped::Pulled { by: pulled, speed }
             }
         }
@@ -468,6 +493,18 @@ mod tests {
         }
         let end = swipe.take(SwipePhase::Ended, 0., 0., 0.001, 700.);
         assert_eq!(end, Swiped::LetGo { turn: 0 });
+    }
+
+    #[test]
+    fn a_flick_turns_the_week_even_when_frames_are_slow() {
+        // As they came while each frame took 50 ms to draw.
+        let mut swipe = Swipe::default();
+        swipe.take(SwipePhase::Began, 0., 0., 1., 700.);
+        for (across, seconds) in [(-14., 0.02), (-64., 0.083), (-12., 0.05)] {
+            swipe.take(SwipePhase::Moved, across, 0., seconds, 700.);
+        }
+        let end = swipe.take(SwipePhase::Ended, 0., 0., 0.0002, 700.);
+        assert_eq!(end, Swiped::LetGo { turn: 1 });
     }
 
     #[test]

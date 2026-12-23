@@ -425,6 +425,10 @@ impl Render for Shell {
             .on_action(cx.listener(Self::back_out))
             .on_action(cx.listener(|this, _: &UndoChange, _, cx| {
                 this.store.update(cx, |store, cx| {
+                    // The question's what's on screen, not what was done.
+                    if store.put_back_moves(cx) {
+                        return;
+                    }
                     if let Some(id) = store.notice().map(|notice| notice.id) {
                         store.undo(id, cx);
                     }
@@ -573,7 +577,7 @@ impl Shell {
 /// What to ask before a change that emails people.
 fn describe_question(what: &Move) -> String {
     let people = match what.guests.as_slice() {
-        guests if guests.iter().any(|g| g == UNLISTED_GUESTS) => "its guests".to_string(),
+        guests if guests.iter().any(|g| g.starts_with(UNLISTED_GUESTS)) => "its guests".to_string(),
         [_] => "its guest".to_string(),
         guests => format!("{} guests", guests.len()),
     };

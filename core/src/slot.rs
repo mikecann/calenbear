@@ -16,15 +16,29 @@ pub fn snap_minute(minute: f64) -> i64 {
 /// A time the clocks skip is the first one after it; midnight at the end of
 /// the day is the next day's.
 pub fn find_time<Tz: TimeZone>(date: NaiveDate, minute: i64, zone: &Tz) -> Option<i64> {
+    find_time_near(date, minute, zone, i64::MIN)
+}
+
+/// `find_time`, and of a time the clocks go through twice, the one nearer
+/// `near`.
+fn find_time_near<Tz: TimeZone>(date: NaiveDate, minute: i64, zone: &Tz, near: i64) -> Option<i64> {
     let date = date.checked_add_days(Days::new(u64::try_from(minute / DAY_MINUTES).ok()?))?;
     let minute = u32::try_from(minute % DAY_MINUTES).ok()?;
     let time = NaiveTime::from_hms_opt(minute / 60, minute % 60, 0)?;
     (0..=4)
         .filter_map(|skipped| {
             let later = date.and_time(time) + chrono::Duration::minutes(skipped * 30);
-            zone.from_local_datetime(&later).earliest()
+            let times = zone.from_local_datetime(&later);
+            let (first, last) = (
+                times.clone().earliest()?.timestamp(),
+                times.latest()?.timestamp(),
+            );
+            Some(if first.abs_diff(near) <= last.abs_diff(near) {
+                first
+            } else {
+                last
+            })
         })
-        .map(|at| at.timestamp())
         .next()
 }
 
@@ -53,7 +67,8 @@ pub fn move_span<Tz: TimeZone>(
     let date = start
         .date()
         .checked_add_signed(chrono::Duration::days(days))?;
-    let starts_at = find_time(date, now, zone)?;
+    let near = span.0 + days * DAY_MINUTES * 60 + (now - was) * 60;
+    let starts_at = find_time_near(date, now, zone, near)?;
     Some((starts_at, starts_at + (span.1 - span.0)))
 }
 
@@ -81,7 +96,7 @@ pub fn stretch_span<Tz: TimeZone>(span: (i64, i64), minutes: f64, zone: &Tz) -> 
         SLOT_MINUTES
     };
     let now = snap_minute(was as f64 + minutes).clamp(least.min(DAY_MINUTES), DAY_MINUTES);
-    let ends_at = find_time(last.date(), now, zone)?;
+    let ends_at = find_time_near(last.date(), now, zone, span.1 + (now - was) * 60)?;
     // Never the other way from the pull: an event shorter than a slot has
     // no less to go to.
     let is_this_way = (ends_at > span.1) == (minutes > 0.);
@@ -380,6 +395,12 @@ mod tests {
         assert_eq!(
             stretch_span(autumn, -15., &New_York),
             Some((autumn.0, time(11, 1, 2, 45)))
+        );
+        // Ending in the hour that happens twice, the second time round.
+        let twice = (time(11, 1, 0, 30), time(11, 1, 1, 45));
+        assert_eq!(
+            stretch_span(twice, -15., &New_York),
+            Some((twice.0, twice.1 - 900))
         );
     }
 

@@ -126,17 +126,19 @@ impl MonthLoad {
         }
     }
 
-    /// Has an event read since in another month as that has it: moved, or
+    /// Has an event read since in another month as that has it: moved, in, or
     /// out of this month (`starts_at` to `ends_at`) altogether.
     pub fn correct_event(&mut self, event: &CalendarEvent, (starts_at, ends_at): (i64, i64)) {
+        self.remove_event(&event.id);
         if event.starts_at < ends_at && event.ends_at > starts_at {
-            self.edit_events(|held| {
-                if held.id == event.id {
-                    *held = event.clone();
-                }
-            });
-        } else {
-            self.remove_event(&event.id);
+            if let MonthLoad::Ready { events }
+            | MonthLoad::Reading {
+                stale: Some(events),
+                ..
+            } = self
+            {
+                Rc::make_mut(events).push(event.clone());
+            }
         }
     }
 
@@ -278,5 +280,22 @@ mod tests {
         };
         assert!(transition_month(Some(&ready), finished(1, Ok(Vec::new()))).is_err());
         assert!(transition_month(None, finished(1, Ok(Vec::new()))).is_err());
+    }
+
+    #[test]
+    fn one_moved_shows_in_every_month_its_now_in_and_no_other() {
+        let at = |starts_at| CalendarEvent {
+            starts_at,
+            ends_at: starts_at + 3600,
+            ..event("a", "cal")
+        };
+        let mut month = MonthLoad::Ready {
+            events: Rc::new(Vec::new()),
+        };
+        month.correct_event(&at(900), (1000, 9000));
+        month.correct_event(&at(1800), (1000, 9000));
+        assert_eq!(month.list_events(), [at(1800)]);
+        month.correct_event(&at(9000), (1000, 9000));
+        assert_eq!(month.list_events(), []);
     }
 }

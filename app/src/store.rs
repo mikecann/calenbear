@@ -375,10 +375,18 @@ impl CalendarStore {
                     Some(MonthLoad::Reading { generation: g, .. }) if *g == generation
                 );
                 if let (true, Ok(read)) = (is_current, &mut result) {
-                    this.edits.drop_gone(generation, &mut read.events);
-                    let settled = this
-                        .edits
-                        .note_read(generation, &read.events, Instant::now());
+                    this.edits.correct_read(
+                        generation,
+                        &mut read.events,
+                        (starts_at, ends_at),
+                        Instant::now(),
+                    );
+                    let settled = this.edits.note_read(
+                        generation,
+                        &read.events,
+                        (starts_at, ends_at),
+                        Instant::now(),
+                    );
                     for event in &settled {
                         for (other, load) in &mut this.months {
                             if *other != month {
@@ -968,6 +976,7 @@ impl CalendarStore {
     fn find_copy(&self, copy_id: &str) -> Option<CalendarEvent> {
         self.find_read_copy(copy_id)
             .or_else(|| self.edits.list_made().find(|event| event.id == copy_id))
+            .or_else(|| self.edits.find_moved(copy_id))
             .map(|event| self.edits.apply(event))
     }
 
@@ -1082,12 +1091,27 @@ impl CalendarStore {
         })
     }
 
-    /// Puts `event` at `span` (its start and end): there straight away, and
-    /// saved to Google, once you've said yes if anyone would be emailed.
-    pub fn move_event(&mut self, event: &MergedEvent, span: (i64, i64), cx: &mut Context<Self>) {
+    /// Puts `event`, picked up from `from` (its start and end), at `span`:
+    /// there straight away, and saved to Google, once you've said yes if
+    /// anyone would be emailed. Not if it isn't at `from` any more: someone
+    /// else moved it meanwhile.
+    pub fn move_event(
+        &mut self,
+        event: &MergedEvent,
+        from: (i64, i64),
+        span: (i64, i64),
+        cx: &mut Context<Self>,
+    ) {
         let Some(copy_id) = event.editable_id.clone() else {
             return;
         };
+        let shown = self.find_copy(&copy_id);
+        if shown.is_none_or(|copy| (copy.starts_at, copy.ends_at) != from) {
+            let text = "It changed while you had hold of it, so it's been left alone";
+            self.show_notice(text.into(), None, cx);
+            cx.notify();
+            return;
+        }
         if self.find_why_fixed(event).is_some() {
             return;
         }
@@ -1189,9 +1213,12 @@ impl CalendarStore {
         match next {
             // Behind any already being asked about, so the question on
             // screen stays the one you're answering.
+            // And under a new number: a yes to the last question about it
+            // isn't one to this.
             Moving::Asking(_) => {
-                let asking = self.moves.remove(index);
-                self.moves.push(asking);
+                let (_, asking) = self.moves.remove(index);
+                let number = self.take_number();
+                self.moves.push((number, asking));
             }
             Moving::Saving(_) => self.run_move(number, cx),
             Moving::Saved(what) => {
@@ -1372,7 +1399,8 @@ impl CalendarStore {
             let _ = this.update(cx, |this, cx| {
                 match deleted {
                     Ok(()) => {
-                        this.edits.note_gone(&id, this.next_generation + 1);
+                        this.edits
+                            .note_gone(&id, this.next_generation + 1, Instant::now());
                         for load in this.months.values_mut() {
                             load.remove_event(&id);
                         }
@@ -1457,6 +1485,16 @@ impl CalendarStore {
         }
         let undo = self.notice.take().and_then(|notice| notice.undo);
         self.clear_notice();
+        // Not out from under the form.
+        let is_open = self.editing.copy_id().is_some_and(|open| match &undo {
+            Some(Undo::Move(what)) => what.copy_ids.iter().any(|id| id == open),
+            Some(Undo::Made(created)) => created.event.id == open,
+            Some(Undo::Answer(_)) | None => false,
+        });
+        if is_open {
+            self.show_notice("Finish editing it in Details first".into(), None, cx);
+            return;
+        }
         match undo {
             Some(Undo::Move(what)) => self.start_move(what, cx),
             Some(Undo::Answer(before)) => self.restore_answers(before, cx),
@@ -1624,7 +1662,7 @@ fn describe_move(what: &Move) -> String {
     };
     match what.guests.as_slice() {
         [] => place,
-        [one] if one != UNLISTED_GUESTS => format!("{place}, and emailed its guest"),
+        [one] if !one.starts_with(UNLISTED_GUESTS) => format!("{place}, and emailed its guest"),
         _ => format!("{place}, and emailed its guests"),
     }
 }

@@ -60,12 +60,24 @@ struct Made {
     saved: Option<SavedAt>,
 }
 
+/// Longer than any read takes: after this nothing still needs telling.
+const READS_FINISH: Duration = Duration::from_secs(600);
+
+struct Known {
+    /// The first read that knows it too.
+    generation: u64,
+    at: Instant,
+    /// The event as it is, or `None` once deleted.
+    event: Option<CalendarEvent>,
+}
+
 #[derive(Default)]
 pub struct ShownEdits {
     moved: HashMap<String, Moved>,
     made: Vec<Made>,
-    /// Events deleted here, by id, and the first reads that can't have them.
-    gone: HashMap<String, u64>,
+    /// What's known of events changed here, by id, that a read begun before
+    /// it doesn't know.
+    known: HashMap<String, Known>,
     /// The id each event made here first showed under, by Google's id for
     /// it, so it stays the same box on screen.
     first_ids: HashMap<String, String>,
@@ -142,25 +154,51 @@ impl ShownEdits {
     }
 
     /// Deleted: no read begun before `generation` brings it back.
-    pub fn note_gone(&mut self, id: &str, generation: u64) {
+    pub fn note_gone(&mut self, id: &str, generation: u64, at: Instant) {
         self.remove_made(id);
         self.moved.remove(id);
-        self.gone.insert(id.to_string(), generation);
+        let known = Known {
+            generation,
+            at,
+            event: None,
+        };
+        self.known.insert(id.to_string(), known);
     }
 
-    /// Takes out of a read begun as `generation` what was deleted since.
-    pub fn drop_gone(&mut self, generation: u64, events: &mut Vec<CalendarEvent>) {
-        self.gone.retain(|_, from| *from > generation);
-        events.retain(|event| !self.gone.contains_key(&event.id));
+    /// Puts right, in a read of `starts_at` to `ends_at` begun as
+    /// `generation`, what's been moved or deleted since it began.
+    pub fn correct_read(
+        &mut self,
+        generation: u64,
+        events: &mut Vec<CalendarEvent>,
+        (starts_at, ends_at): (i64, i64),
+        now: Instant,
+    ) {
+        self.known
+            .retain(|_, known| now.saturating_duration_since(known.at) < READS_FINISH);
+        for (id, known) in &self.known {
+            if known.generation <= generation {
+                continue;
+            }
+            events.retain(|event| event.id != *id);
+            events.extend(
+                known
+                    .event
+                    .iter()
+                    .filter(|e| e.starts_at < ends_at && e.ends_at > starts_at)
+                    .cloned(),
+            );
+        }
     }
 
-    /// Lets go of what the read of `events`, started as `generation`, makes
-    /// plain. The moved copies it settles, as read: any month read earlier
+    /// Lets go of what the read of `events` between `starts_at` and
+    /// `ends_at`, started as `generation`, makes plain. The moved copies it settles, as read: any month read earlier
     /// has them as they were.
     pub fn note_read(
         &mut self,
         generation: u64,
         events: &[CalendarEvent],
+        (starts_at, ends_at): (i64, i64),
         now: Instant,
     ) -> Vec<CalendarEvent> {
         let mut settled = Vec::new();
@@ -173,7 +211,14 @@ impl ShownEdits {
                 moved.before = None;
             }
             if moved.is_settled(id, generation, events, now) {
-                settled.extend(events.iter().find(|event| event.id == *id).cloned());
+                let event = events.iter().find(|event| event.id == *id).cloned();
+                let known = Known {
+                    generation: moved.saved.map_or(generation, |saved| saved.generation),
+                    at: now,
+                    event: event.clone(),
+                };
+                self.known.insert(id.clone(), known);
+                settled.extend(event);
                 return false;
             }
             // Never turned up where it went: it's gone since.
@@ -181,10 +226,8 @@ impl ShownEdits {
                 saved.generation <= generation
                     && now.saturating_duration_since(saved.at) > COPIES_CATCH_UP
             });
-            if is_overdue {
-                moved.event = None;
-            }
-            true
+            let went_here = moved.span.0 < ends_at && moved.span.1 > starts_at;
+            !(is_overdue && went_here)
         });
         self.made.retain(|made| {
             let Some(saved) = made.saved.filter(|s| s.generation <= generation) else {
@@ -222,6 +265,11 @@ impl ShownEdits {
         self.made.iter().map(|made| &made.event)
     }
 
+    /// The moved copy `id`, as it was when it was moved.
+    pub fn find_moved(&self, id: &str) -> Option<&CalendarEvent> {
+        self.moved.get(id)?.event.as_ref()
+    }
+
     /// The copies moved, with each as it was when it was.
     pub fn list_moved(&self) -> impl Iterator<Item = (&String, Option<&CalendarEvent>)> {
         self.moved
@@ -239,6 +287,8 @@ impl ShownEdits {
 mod tests {
     use super::*;
     use calenbear_core::Participation;
+
+    const ALWAYS: (i64, i64) = (i64::MIN, i64::MAX);
 
     fn event(id: &str, starts_at: i64) -> CalendarEvent {
         CalendarEvent {
@@ -272,11 +322,11 @@ mod tests {
         let mut edits = ShownEdits::default();
         let now = Instant::now();
         edits.move_copies(&ids(&["a"]), &[], "a", (900, 4500));
-        edits.note_read(5, &[event("a", 0)], now);
+        edits.note_read(5, &[event("a", 0)], ALWAYS, now);
         edits.note_saved(&ids(&["a"]), 7, now);
-        edits.note_read(6, &[event("a", 0)], now);
+        edits.note_read(6, &[event("a", 0)], ALWAYS, now);
         assert_eq!(edits.find_span(&event("a", 0)), (900, 4500));
-        edits.note_read(7, &[event("a", 900)], now);
+        edits.note_read(7, &[event("a", 900)], ALWAYS, now);
         assert!(!edits.is_moved("a"));
     }
 
@@ -287,10 +337,10 @@ mod tests {
         edits.move_copies(&ids(&["a"]), &[], "a", (900, 4500));
         edits.note_saved(&ids(&["a"]), 7, now);
         // Another month: it says nothing about this event.
-        edits.note_read(7, &[event("other", 0)], now);
+        edits.note_read(7, &[event("other", 0)], ALWAYS, now);
         assert!(edits.is_moved("a"));
         // Someone moved it again.
-        edits.note_read(8, &[event("a", 1800)], now);
+        edits.note_read(8, &[event("a", 1800)], ALWAYS, now);
         assert_eq!(edits.find_span(&event("a", 1800)), (1800, 5400));
     }
 
@@ -300,14 +350,14 @@ mod tests {
         let now = Instant::now();
         edits.move_copies(&ids(&["a", "b"]), &[], "a", (900, 4500));
         edits.note_saved(&ids(&["a", "b"]), 7, now);
-        edits.note_read(7, &[event("a", 900), event("b", 0)], now);
+        edits.note_read(7, &[event("a", 900), event("b", 0)], ALWAYS, now);
         assert_eq!(edits.find_span(&event("b", 0)), (900, 4500));
-        edits.note_read(8, &[event("b", 900)], now);
+        edits.note_read(8, &[event("b", 900)], ALWAYS, now);
         assert!(!edits.is_moved("b"));
         // One that never hears about it is believed in the end.
         edits.move_copies(&ids(&["b"]), &[], "a", (900, 4500));
         edits.note_saved(&ids(&["b"]), 9, now);
-        edits.note_read(9, &[event("b", 0)], now + Duration::from_secs(121));
+        edits.note_read(9, &[event("b", 0)], ALWAYS, now + Duration::from_secs(121));
         assert!(!edits.is_moved("b"));
     }
 
@@ -322,7 +372,7 @@ mod tests {
         assert_eq!(edits.find_span(&event("a", 0)), (900, 4500));
         // Read while it was being asked about: the read's right.
         edits.move_copies(&ids(&["a"]), &[], "a", (0, 3600));
-        edits.note_read(7, &[event("a", 900)], now);
+        edits.note_read(7, &[event("a", 900)], ALWAYS, now);
         assert!(edits.is_moved("a"));
         edits.put_back(&ids(&["a"]));
         assert!(!edits.is_moved("a"));
@@ -333,13 +383,13 @@ mod tests {
         let mut edits = ShownEdits::default();
         let now = Instant::now();
         edits.add_made(event("new-1", 0));
-        edits.note_read(3, &[], now);
+        edits.note_read(3, &[], ALWAYS, now);
         assert_eq!(edits.list_made().count(), 1);
         edits.note_made("new-1", event("google|x", 0), 4, now);
         assert_eq!(edits.find_first_id("google|x"), "new-1");
-        edits.note_read(3, &[], now);
+        edits.note_read(3, &[], ALWAYS, now);
         assert_eq!(edits.list_made().count(), 1);
-        edits.note_read(4, &[event("google|x", 0)], now);
+        edits.note_read(4, &[event("google|x", 0)], ALWAYS, now);
         assert_eq!(edits.list_made().count(), 0);
         assert_eq!(edits.find_first_id("google|x"), "new-1");
     }
@@ -351,28 +401,41 @@ mod tests {
         edits.move_copies(&ids(&["a"]), &[event("a", 0)], "a", (900, 4500));
         edits.note_saved(&ids(&["a"]), 7, now);
         // The month it left, read again without it.
-        assert_eq!(edits.note_read(7, &[], now), []);
-        assert!(edits.list_moved().any(|(_, was)| was.is_some()));
+        assert_eq!(edits.note_read(7, &[], ALWAYS, now), []);
+        assert_eq!(edits.find_moved("a"), Some(&event("a", 0)));
         // The month it went to: any other month's told.
-        let settled = edits.note_read(8, &[event("a", 900)], now);
+        let settled = edits.note_read(8, &[event("a", 900)], ALWAYS, now);
         assert_eq!(settled, [event("a", 900)]);
+        // A read of the month it left, begun before the save and only now
+        // finished, doesn't bring it back.
+        let mut late = vec![event("a", 0)];
+        edits.correct_read(6, &mut late, (0, 800), now);
+        assert_eq!(late, []);
+        let mut late = vec![event("a", 0)];
+        edits.correct_read(6, &mut late, (0, 1000), now);
+        assert_eq!(late, [event("a", 900)]);
         // One deleted elsewhere meanwhile isn't drawn for ever.
         edits.move_copies(&ids(&["b"]), &[event("b", 0)], "b", (900, 4500));
         edits.note_saved(&ids(&["b"]), 9, now);
-        edits.note_read(9, &[], now + Duration::from_secs(121));
-        assert!(edits.list_moved().all(|(_, was)| was.is_none()));
+        let late = now + Duration::from_secs(121);
+        edits.note_read(9, &[], (-9000, 0), late);
+        assert!(edits.is_moved("b"));
+        edits.note_read(9, &[], ALWAYS, late);
+        assert!(!edits.is_moved("b"));
     }
 
     #[test]
     fn a_read_begun_before_a_delete_doesnt_bring_it_back() {
         let mut edits = ShownEdits::default();
-        edits.note_gone("a", 7);
-        let mut late = vec![event("a", 0), event("b", 0)];
-        edits.drop_gone(6, &mut late);
-        assert_eq!(late, [event("b", 0)]);
+        let now = Instant::now();
+        edits.note_gone("a", 7, now);
         // Undone in Google itself, say: a later read's believed.
         let mut later = vec![event("a", 0)];
-        edits.drop_gone(7, &mut later);
+        edits.correct_read(7, &mut later, (0, 9000), now);
         assert_eq!(later.len(), 1);
+        // One begun before, however late it finishes.
+        let mut late = vec![event("a", 0), event("b", 0)];
+        edits.correct_read(6, &mut late, (0, 9000), now);
+        assert_eq!(late, [event("b", 0)]);
     }
 }

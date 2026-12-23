@@ -7,7 +7,7 @@ use std::rc::Rc;
 use calenbear_core::{
     layout_day, list_week_days, place_in_lanes, DaySpan, MergedEvent, Participation, RowSpan,
 };
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
 
 use crate::motion::Spot;
 use crate::store::CalendarStore;
@@ -118,6 +118,13 @@ fn is_unanswered(event: &MergedEvent) -> bool {
     )
 }
 
+/// Which day of an event that began at `starts_at` `date` is, counted in
+/// dates: a day the clocks change on isn't 24 hours.
+fn find_part<Tz: TimeZone>(starts_at: i64, date: NaiveDate, zone: &Tz) -> i64 {
+    let began = DateTime::from_timestamp(starts_at, 0).unwrap_or_default();
+    (date - began.with_timezone(zone).date_naive()).num_days()
+}
+
 fn list_timed(
     store: &CalendarStore,
     visible: &[MergedEvent],
@@ -136,7 +143,7 @@ fn list_timed(
             let part = if is_first_day {
                 0
             } else {
-                (day.starts_at - event.shown.starts_at) / (24 * 3600) + 1
+                find_part(event.shown.starts_at, day.date, &Local)
             };
             boxes.push((
                 (store.find_box_id(event), part),
@@ -210,7 +217,10 @@ fn list_bars(
             let shown = &event.shown;
             let comes_in = shown.starts_at < starts_at;
             let part = if comes_in {
-                (starts_at - shown.starts_at) / (7 * 24 * 3600) + 1
+                days.first()
+                    .map_or(0, |day| find_part(shown.starts_at, day.date, &Local))
+                    / 7
+                    + 1
             } else {
                 0
             };
@@ -237,8 +247,20 @@ fn list_bars(
 
 #[cfg(test)]
 mod tests {
-    use super::{find_monday, find_week_number};
-    use chrono::NaiveDate;
+    use super::{find_monday, find_part, find_week_number};
+    use chrono::{NaiveDate, TimeZone};
+    use chrono_tz::America::New_York;
+
+    #[test]
+    fn each_day_of_a_long_event_is_its_own_box_when_the_clocks_change() {
+        // 8 March 2026 has 23 hours there.
+        let began = New_York.with_ymd_and_hms(2026, 3, 7, 0, 0, 0).unwrap();
+        let part = |day| {
+            let date = NaiveDate::from_ymd_opt(2026, 3, day).unwrap();
+            find_part(began.timestamp(), date, &New_York)
+        };
+        assert_eq!([part(8), part(9), part(10)], [1, 2, 3]);
+    }
 
     #[test]
     fn weeks_are_numbered_from_monday_to_monday() {

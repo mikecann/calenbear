@@ -15,7 +15,8 @@ use crate::convert::read_time;
 pub struct EditableEvent {
     pub draft: EventDraft,
     /// Who else is invited, by address: saving emails them the change.
-    /// `UNLISTED_GUESTS` stands for any Google didn't name.
+    /// One starting with `UNLISTED_GUESTS` stands for any Google didn't name,
+    /// as of this version: a yes to those isn't a yes to any added since.
     pub guests: Vec<String>,
     /// Google's version of it when read: saving fails if it has changed
     /// since, rather than undoing someone else's change.
@@ -27,7 +28,8 @@ pub struct EditableEvent {
     end_time_zone: Option<String>,
 }
 
-/// In `EditableEvent::guests`, a guest list too long for Google to send.
+/// How an entry of `EditableEvent::guests` starts that isn't an address: a
+/// guest list too long for Google to send, or a guest without one.
 pub const UNLISTED_GUESTS: &str = "*";
 
 impl EditableEvent {
@@ -53,6 +55,8 @@ pub(crate) fn to_editable(event: &Value, email: &str) -> Option<EditableEvent> {
                 .is_some_and(|address| address.eq_ignore_ascii_case(email))
     };
     // A guest list too long for Google to send has guests, whoever's in it.
+    let etag = event["etag"].as_str().filter(|etag| !etag.is_empty())?;
+    let unlisted = format!("{UNLISTED_GUESTS}{etag}");
     let mut guests: Vec<String> = event["attendees"]
         .as_array()
         .into_iter()
@@ -61,14 +65,12 @@ pub(crate) fn to_editable(event: &Value, email: &str) -> Option<EditableEvent> {
         .map(|g| {
             g["email"]
                 .as_str()
-                .unwrap_or(UNLISTED_GUESTS)
-                .to_lowercase()
+                .map_or(unlisted.clone(), str::to_lowercase)
         })
         .collect();
     if event["attendeesOmitted"].as_bool() == Some(true) {
-        guests.push(UNLISTED_GUESTS.to_string());
+        guests.push(unlisted);
     }
-    let etag = event["etag"].as_str().filter(|etag| !etag.is_empty())?;
     Some(EditableEvent {
         draft: EventDraft {
             title: text("summary"),
@@ -181,7 +183,11 @@ mod tests {
         big["attendees"] = json!([{"email": ME, "self": true}]);
         assert!(!to_editable(&big, ME).unwrap().has_guests());
         big["attendeesOmitted"] = json!(true);
-        assert_eq!(to_editable(&big, ME).unwrap().guests, [UNLISTED_GUESTS]);
+        let guests = to_editable(&big, ME).unwrap().guests;
+        assert!(guests[0].starts_with(UNLISTED_GUESTS));
+        // Changed since: who's left out may have too.
+        big["etag"] = json!("\"4\"");
+        assert_ne!(to_editable(&big, ME).unwrap().guests, guests);
     }
 
     #[test]

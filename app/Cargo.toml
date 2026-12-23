@@ -28,3 +28,6 @@ url = "2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+chrono-tz = "0.10"

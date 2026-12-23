@@ -2,6 +2,7 @@
 //! What it shows and how it moves is here; `week_view` works a week out,
 //! `week_draw` draws it, and `grab` is what the pointer has hold of.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
@@ -409,17 +410,11 @@ impl WeekPanel {
                 let (Some(timed), Some(span)) = (self.find_timed(&key), landing) else {
                     return;
                 };
-                // Read again while it was in the hand, and it's not where it
-                // was picked up from: someone else moved it.
-                let is_where_it_was = self.find_shown_span(&key) == self.held_from;
-                self.store.update(cx, |store, cx| {
-                    if is_where_it_was {
-                        store.move_event(&timed.event, span, cx);
-                    } else {
-                        let text = "It changed while you had hold of it, so it's been left alone";
-                        store.show_notice(text.into(), None, cx);
-                    }
-                });
+                if let Some(from) = self.held_from {
+                    self.store.update(cx, |store, cx| {
+                        store.move_event(&timed.event, from, span, cx);
+                    });
+                }
             }
             Dropped::Covered { day, from, to } => self.start_naming(day, from, to, window, cx),
         }
@@ -642,7 +637,7 @@ impl WeekPanel {
                 Cue {
                     key: key.clone(),
                     spot: landing
-                        .filter(|_| held.as_ref() == Some(key))
+                        .filter(|_| held.as_ref().is_some_and(|held| held.0 == key.0))
                         .and_then(|landing| {
                             let from = self.held_from.unwrap_or(landing);
                             find_held_spot(*week, from, landing, timed.spot)
@@ -768,10 +763,15 @@ fn find_held_spot(
         // many days, from midnight still, to where the event now ends.
         let day = laid_out_day + day - from_day;
         let (end_day, end) = find_place(landing.1)?;
-        let end = if end_day > day { 24. * 60. } else { end };
+        // Nothing of it, when it now ends before this day does begin.
+        let height = match end_day.cmp(&day) {
+            Ordering::Greater => 24. * 60.,
+            Ordering::Equal => end,
+            Ordering::Less => 0.,
+        };
         return (0..7).contains(&day).then_some(Spot {
             left: day as f64 + laid_out.left.fract(),
-            height: end.max(SLOT_MINUTES as f64),
+            height,
             ..laid_out
         });
     }
@@ -925,5 +925,8 @@ mod tests {
         let later = (was.0 + 86_400 + 1800, was.1 + 86_400 + 1800);
         let spot = find_held_spot(week, was, later, rest).unwrap();
         assert_eq!((spot.left, spot.top, spot.height), (1., 0., 90.));
+        let earlier = (was.0 - 7200, was.1 - 7200);
+        let spot = find_held_spot(week, was, earlier, rest).unwrap();
+        assert_eq!((spot.left, spot.height), (0., 0.));
     }
 }

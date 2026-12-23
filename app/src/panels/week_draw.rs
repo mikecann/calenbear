@@ -919,9 +919,10 @@ fn listen_to_pointer(panel: WeakEntity<WeekPanel>) -> impl IntoElement {
                 // Pressed again without being let go: that wasn't heard. The
                 // press goes on to whatever it's on.
                 if phase == DispatchPhase::Capture {
-                    let _ = this.update(cx, |panel, _| {
+                    let _ = this.update(cx, |panel, cx| {
                         if !panel.grab.is_idle() {
                             panel.lose_hold();
+                            cx.notify();
                         }
                     });
                 }

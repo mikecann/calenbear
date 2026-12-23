@@ -728,6 +728,7 @@ dependencies = [
  "calenbear-eventkit",
  "calenbear-google",
  "chrono",
+ "chrono-tz",
  "futures",
  "gpui-kit",
  "serde",
